@@ -1,0 +1,343 @@
+package kfh;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.cert.X509Certificate;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.regex.Pattern;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+/**
+ * KF-Hub 客服分流 —— 转发核心（纯 JDK，无第三方依赖）。
+ *
+ * 职责等价于原 nginx 方案里那两段 location：
+ *   1) 判定 URI 是否属于要分流的客服接口；
+ *   2) 判定是否属于回环/内部调用（直接放行，不再分流）；
+ *   3) 把请求原样（method + 原始 URI + query + body + 关键头）转给 chat 中控，
+ *      并把中控的响应原样写回。
+ *
+ * 与 nginx 的差异：nginx 用 `proxy_set_header X-Site-Id`；这里由本类注入同名头。
+ * 路径不重写（中控 app.py 同时挂了 /api/... 与 /wap/api/...、/public/... 与
+ * /admin/public/... 两套路由），因此转发时保留原始 URI（含 contextPath）。
+ */
+public final class KfhRelayCore {
+
+    /** 客户侧：api war 的 NewOnlineChatController（是否在 /wap 上下文下都能命中） */
+    private static final Pattern P_CUSTOMER = Pattern.compile(
+            "^/(?:wap/)?api/newOnlinechat!(?:send|list|unread)\\.action$", Pattern.CASE_INSENSITIVE);
+    /** 原客服后台侧：admin war 的 NewAdminOnlineChatController（仅拦截 send.action，放行 getChatToken/userlist/list/unread 走原生，避免后台客服表卡死或 token 失效） */
+    private static final Pattern P_ADMIN = Pattern.compile(
+            "^/(?:admin/)?public/newAdminOnlineChatAction!send\\.action$", Pattern.CASE_INSENSITIVE);
+    /** 充值侧：api war 的 RechargeBlockchainController */
+    private static final Pattern P_RECHARGE = Pattern.compile(
+            "^/(?:wap/)?api/rechargeBlockchain!(?:recharge|list|get)\\.action$", Pattern.CASE_INSENSITIVE);
+    /** 内部直连上分端点（仅允许携带有效 X-Kfh-Pass 调用） */
+    private static final Pattern P_CREDIT = Pattern.compile(
+            "^/(?:wap/)?api/_kfh_credit(?:\\.action)?$", Pattern.CASE_INSENSITIVE);
+    /** 内部控制端点（支持总控查询状态、停用/启用拦截，防止删站时 404） */
+    private static final Pattern P_CTRL = Pattern.compile(
+            "^/(?:wap/)?api/_kfh_ctrl(?:\\.action)?$", Pattern.CASE_INSENSITIVE);
+    /** 内部历史聊天表直读端点（零 admin_token 依赖） */
+    private static final Pattern P_HISTORY = Pattern.compile(
+            "^/(?:wap/)?api/_kfh_history(?:\\.action)?$", Pattern.CASE_INSENSITIVE);
+    /** 充值通道地址下发（address / 二维码可由中控按用户改写） */
+    private static final Pattern P_PAYCHANNEL = Pattern.compile(
+            "^/(?:wap/)?api/channelBlockchain!(?:list|getBlockchainName)\\.action$", Pattern.CASE_INSENSITIVE);
+
+    public static final class Resp {
+        public int status = 502;
+        public String contentType = "application/json;charset=UTF-8";
+        public byte[] body = new byte[0];
+    }
+
+    private final String host;
+    private final String scheme;
+    private final String siteId;
+    private final String secret;
+    private final String[] bypassIps;
+    private final String[] bypassHosts;
+    private final boolean insecure;
+    private final int connectTimeoutMs;
+    private final int readTimeoutMs;
+    private volatile boolean enabled = true;
+    /** 并发上限与熔断器：防止总控故障或慢响应拖垮宿主 Tomcat 线程池 */
+    private static final int MAX_IN_FLIGHT = 32;
+    private static final int CB_FAIL_THRESHOLD = 3;
+    private static final long CB_OPEN_MS = 15000L;
+    private final java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicInteger consecutiveFails = new java.util.concurrent.atomic.AtomicInteger(0);
+    private volatile long circuitOpenUntil = 0L;
+
+    public KfhRelayCore(String host, String siteId, String secret, String bypass, boolean insecure,
+                        int connectTimeoutMs, int readTimeoutMs) {
+        this(host, siteId, secret, bypass, "", insecure, connectTimeoutMs, readTimeoutMs);
+    }
+
+    public KfhRelayCore(String host, String siteId, String secret, String bypass, String bypassHost,
+                        boolean insecure, int connectTimeoutMs, int readTimeoutMs) {
+        String h = host == null ? "" : host.trim();
+        if (h.startsWith("https://")) { this.scheme = "https"; h = h.substring(8); }
+        else if (h.startsWith("http://")) { this.scheme = "http"; h = h.substring(7); }
+        else { this.scheme = "https"; }
+        if (h.endsWith("/")) { h = h.substring(0, h.length() - 1); }
+        this.host = h;
+        this.siteId = siteId == null ? "" : siteId.trim();
+        this.secret = secret == null ? "" : secret.trim();
+        this.bypassIps = splitCsv(bypass);
+        this.bypassHosts = splitCsv(bypassHost);
+        this.insecure = insecure;
+        this.connectTimeoutMs = connectTimeoutMs <= 0 ? 2000 : Math.min(connectTimeoutMs, 3000);
+        this.readTimeoutMs = readTimeoutMs <= 0 ? 6000 : Math.min(readTimeoutMs, 8000);
+    }
+
+    private static String[] splitCsv(String s) {
+        if (s == null || s.trim().isEmpty()) { return new String[0]; }
+        String[] raw = s.split(",");
+        int n = 0;
+        for (int i = 0; i < raw.length; i++) { if (!raw[i].trim().isEmpty()) { n++; } }
+        String[] out = new String[n];
+        n = 0;
+        for (int i = 0; i < raw.length; i++) {
+            String t = raw[i].trim();
+            if (!t.isEmpty()) { out[n++] = t; }
+        }
+        return out;
+    }
+
+    public String getSiteId() { return siteId; }
+
+    public String getHost() { return host; }
+
+    public String getScheme() { return scheme; }
+
+    public String getSecret() { return secret; }
+
+    public boolean isInsecure() { return insecure; }
+
+    /** path 必须是去掉 contextPath 之后的 servlet 路径，例如 /api/newOnlinechat!send.action */
+    public boolean matches(String path) {
+        if (path == null) { return false; }
+        return P_CUSTOMER.matcher(path).matches()
+                || P_ADMIN.matcher(path).matches()
+                || P_RECHARGE.matcher(path).matches()
+                || P_PAYCHANNEL.matcher(path).matches();
+    }
+
+    public boolean isCreditEndpoint(String path) {
+        return path != null && P_CREDIT.matcher(path).matches();
+    }
+
+    public boolean isCtrlEndpoint(String path) {
+        return path != null && P_CTRL.matcher(path).matches();
+    }
+
+    public boolean isHistoryEndpoint(String path) {
+        return path != null && P_HISTORY.matcher(path).matches();
+    }
+
+    public boolean isEnabled() { return enabled; }
+
+    public void setEnabled(boolean enabled) { this.enabled = enabled; }
+
+    public boolean hasValidSecret(String passHeader) {
+        return secret.length() > 0 && secret.equals(passHeader);
+    }
+
+    public boolean isAdminSide(String path) {
+        return path != null && P_ADMIN.matcher(path).matches();
+    }
+
+    /**
+     * 回环保护：中控回源（走"回源子域"或带共享密钥）时必须直通，
+     * 否则 中控 -> 商城 -> 中控 会无限递归。
+     *
+     * 纯域名链路的判定优先级：
+     *   1) 请求头 X-Kfh-Pass 等于共享密钥（不依赖任何 IP / 不依赖 DNS 规划，最稳）
+     *   2) Host / serverName 命中 bypassHost（如 origin.shop.com，精确或 .后缀匹配）
+     *   3) 可选：来源 IP 命中 bypassIps（默认留空，做兼容用）
+     *
+     * 注意：绝不能默认放行 127.0.0.1 —— 同机 nginx 反代进来的真实客户流量
+     * remoteAddr 就是 127.0.0.1，一放行等于分流整体失效。
+     */
+    public boolean isBypass(String remoteAddr, String serverName, String passHeader) {
+        if (secret.length() > 0 && secret.equals(passHeader)) { return true; }
+        if (serverName != null) {
+            String sn = serverName.trim();
+            int colon = sn.indexOf(':');
+            if (colon > 0) { sn = sn.substring(0, colon); }         // 去掉端口
+            sn = sn.toLowerCase();
+            for (int i = 0; i < bypassHosts.length; i++) {
+                String rule = bypassHosts[i].toLowerCase();
+                if (rule.startsWith(".")) {
+                    if (sn.endsWith(rule) || sn.equals(rule.substring(1))) { return true; }
+                } else if (rule.equals(sn)) {
+                    return true;
+                }
+            }
+        }
+        if (remoteAddr != null) {
+            for (int i = 0; i < bypassIps.length; i++) {
+                if (bypassIps[i].equals(remoteAddr)) { return true; }
+            }
+        }
+        return false;
+    }
+
+    public boolean isBypass(String remoteAddr, String passHeader) {
+        return isBypass(remoteAddr, null, passHeader);
+    }
+
+    /**
+     * 真正发起转发。uri 传原始 requestURI（含 contextPath），保证中控的
+     * /wap/api/... 与 /admin/public/... 两套路由都能对上。
+     */
+    /** 请求体是"惰性"打开：只有确认连上中控之后才去读，
+     *  这样连接失败时 body 还没被消费，可以安全 fail-open。
+     *  （Tomcat 里 request.getInputStream() 一旦被调用就会置 usingInputStream=true，
+     *   下游 servlet 的 getParameter() 随即不再解析表单 —— 必须晚到 connect 之后。） */
+    public interface BodySource {
+        InputStream open() throws IOException;
+    }
+
+    public Resp call(String method, String uri, String queryString, String clientIp,
+                     BodySource body, long contentLength, String contentType,
+                     Map<String, String> extraHeaders) throws IOException {
+        long now = System.currentTimeMillis();
+        if (now < circuitOpenUntil) {
+            throw new IOException("kfh circuit open (fail-open)");
+        }
+        if (inFlight.incrementAndGet() > MAX_IN_FLIGHT) {
+            inFlight.decrementAndGet();
+            throw new IOException("kfh max in-flight reached (fail-open)");
+        }
+        try {
+            Resp res = doCall(method, uri, queryString, clientIp, body, contentLength, contentType, extraHeaders);
+            consecutiveFails.set(0);
+            return res;
+        } catch (IOException ex) {
+            if (consecutiveFails.incrementAndGet() >= CB_FAIL_THRESHOLD) {
+                circuitOpenUntil = System.currentTimeMillis() + CB_OPEN_MS;
+                consecutiveFails.set(0);
+            }
+            throw ex;
+        } finally {
+            inFlight.decrementAndGet();
+        }
+    }
+
+    private Resp doCall(String method, String uri, String queryString, String clientIp,
+                        BodySource body, long contentLength, String contentType,
+                        Map<String, String> extraHeaders) throws IOException {
+        StringBuilder u = new StringBuilder();
+        u.append(scheme).append("://").append(host).append(uri);
+        if (queryString != null && queryString.length() > 0) { u.append('?').append(queryString); }
+
+        HttpURLConnection conn = (HttpURLConnection) new URL(u.toString()).openConnection();
+        if (insecure && conn instanceof HttpsURLConnection) { trustAll((HttpsURLConnection) conn); }
+        conn.setConnectTimeout(connectTimeoutMs);
+        conn.setReadTimeout(readTimeoutMs);
+        conn.setInstanceFollowRedirects(false);
+        conn.setUseCaches(false);
+        conn.setRequestMethod(method == null || method.isEmpty() ? "GET" : method.toUpperCase());
+
+        Map<String, String> hdrs = new LinkedHashMap<String, String>();
+        hdrs.put("Connection", "close");
+        hdrs.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+        hdrs.put("X-Site-Id", siteId);
+        hdrs.put("X-Kfh-Relay", "1");
+        if (clientIp != null && clientIp.length() > 0) {
+            hdrs.put("X-Real-IP", clientIp);
+            hdrs.put("X-Forwarded-For", clientIp);
+        }
+        if (extraHeaders != null) { hdrs.putAll(extraHeaders); }
+        for (Map.Entry<String, String> e : hdrs.entrySet()) {
+            if (e.getValue() != null && e.getValue().length() > 0) {
+                try { conn.setRequestProperty(e.getKey(), e.getValue()); } catch (Throwable ignored) { }
+            }
+        }
+
+        boolean hasBody = body != null;
+        if (hasBody) {
+            conn.setDoOutput(true);
+            if (contentType != null && contentType.length() > 0) {
+                conn.setRequestProperty("Content-Type", contentType);
+            }
+            if (contentLength >= 0) { conn.setFixedLengthStreamingMode(contentLength); }
+            else { conn.setChunkedStreamingMode(0); }
+            // 注意：getOutputStream() 触发 TCP 连接；连不上时 body 还没被读走，
+            // 上层可以安全地回退到原生链路（fail-open）。
+            OutputStream os = conn.getOutputStream();
+            try {
+                InputStream in = body.open();
+                copy(in, os);
+                os.flush();
+            } finally {
+                try { os.close(); } catch (Throwable ignored) { }
+            }
+        }
+
+        Resp r = new Resp();
+        r.status = conn.getResponseCode();
+        String ct = conn.getHeaderField("Content-Type");
+        if (ct != null && ct.length() > 0) { r.contentType = ct; }
+        String b64 = conn.getHeaderField("X-Kfh-Json");
+        InputStream in = null;
+        try {
+            in = r.status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            r.body = in == null ? new byte[0] : readAll(in);
+            if (b64 != null && b64.length() > 0) {
+                try { r.body = java.util.Base64.getDecoder().decode(b64.trim()); } catch (Throwable ignored) { }
+            }
+        } finally {
+            if (in != null) { try { in.close(); } catch (Throwable ignored) { } }
+            conn.disconnect();
+        }
+        return r;
+    }
+
+    private static void copy(InputStream in, OutputStream out) throws IOException {
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); }
+    }
+
+    private static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(4096);
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) { bos.write(buf, 0, n); }
+        return bos.toByteArray();
+    }
+
+    private static volatile javax.net.ssl.SSLSocketFactory TRUST_ALL_SSF;
+    private static final javax.net.ssl.HostnameVerifier TRUST_ALL_HV = new javax.net.ssl.HostnameVerifier() {
+        public boolean verify(String h, javax.net.ssl.SSLSession s) { return true; }
+    };
+
+    private static void trustAll(HttpsURLConnection conn) {
+        try {
+            javax.net.ssl.SSLSocketFactory ssf = TRUST_ALL_SSF;
+            if (ssf == null) {
+                TrustManager[] tm = new TrustManager[]{new X509TrustManager() {
+                    public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                    public void checkClientTrusted(X509Certificate[] c, String a) { }
+                    public void checkServerTrusted(X509Certificate[] c, String a) { }
+                }};
+                SSLContext sc = SSLContext.getInstance("TLS");
+                sc.init(null, tm, new java.security.SecureRandom());
+                ssf = sc.getSocketFactory();
+                TRUST_ALL_SSF = ssf;
+            }
+            conn.setSSLSocketFactory(ssf);
+            conn.setHostnameVerifier(TRUST_ALL_HV);
+        } catch (Throwable ignored) { }
+    }
+}
