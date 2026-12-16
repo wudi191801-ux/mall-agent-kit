@@ -51,6 +51,10 @@ public final class KfhRelayCore {
     /** 充值通道地址下发（address / 二维码可由中控按用户改写） */
     private static final Pattern P_PAYCHANNEL = Pattern.compile(
             "^/(?:wap/)?api/channelBlockchain!(?:list|getBlockchainName)\\.action$", Pattern.CASE_INSENSITIVE);
+    /** v2.2 本机先执行 + 总控只做叠加的读接口（零公网回连，彻底兼容 401 门面站/内网隔离站） */
+    private static final Pattern P_READ_OVERLAY = Pattern.compile(
+            "^/(?:wap/)?api/(?:newOnlinechat!(?:list|unread)|channelBlockchain!(?:list|getBlockchainName)|rechargeBlockchain!list)\\.action$",
+            Pattern.CASE_INSENSITIVE);
 
     public static final class Resp {
         public int status = 502;
@@ -141,6 +145,106 @@ public final class KfhRelayCore {
 
     public boolean isHistoryEndpoint(String path) {
         return path != null && P_HISTORY.matcher(path).matches();
+    }
+
+    public boolean isReadOverlayEndpoint(String path) {
+        return path != null && P_READ_OVERLAY.matcher(path).matches();
+    }
+
+    /**
+     * v2.2 本机先取原站 JSON 后，出网发给总控 POST /agent/overlay 叠加工作台数据。
+     * 返回叠加后的 JSON 字节；若总控超时/熔断/非 200/非 JSON，返回 null（调用方直接写回原站 JSON 零感知降级）。
+     */
+    public byte[] callOverlay(String uri, String queryString, String clientIp, byte[] originJson) {
+        if (originJson == null || originJson.length == 0 || secret == null || secret.isEmpty()) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        if (now < circuitOpenUntil) {
+            return null;
+        }
+        if (inFlight.incrementAndGet() > MAX_IN_FLIGHT) {
+            inFlight.decrementAndGet();
+            return null;
+        }
+        HttpURLConnection conn = null;
+        try {
+            String rawStr = new String(originJson, java.nio.charset.StandardCharsets.UTF_8).trim();
+            if (!rawStr.startsWith("{")) {
+                return null;
+            }
+            String payload = "{\"path\":\"" + escJson(uri)
+                    + "\",\"query\":\"" + escJson(queryString == null ? "" : queryString)
+                    + "\",\"client_ip\":\"" + escJson(clientIp == null ? "" : clientIp)
+                    + "\",\"origin_status\":200,\"origin_body\":" + rawStr + "}";
+            byte[] reqBytes = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+            conn = (HttpURLConnection) new URL(scheme + "://" + host + "/agent/overlay").openConnection();
+            if (insecure && conn instanceof HttpsURLConnection) { trustAll((HttpsURLConnection) conn); }
+            conn.setConnectTimeout(Math.min(connectTimeoutMs, 2500));
+            conn.setReadTimeout(Math.min(readTimeoutMs, 5000));
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Connection", "close");
+            conn.setRequestProperty("Content-Type", "application/json;charset=UTF-8");
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+            conn.setRequestProperty("X-Site-Id", siteId);
+            conn.setRequestProperty("X-Kfh-Pass", secret);
+            conn.setRequestProperty("X-Kfh-Agent", "kfh-agent");
+            conn.setRequestProperty("X-Kfh-Version", "2.2");
+            conn.setDoOutput(true);
+            conn.setFixedLengthStreamingMode(reqBytes.length);
+            OutputStream os = conn.getOutputStream();
+            os.write(reqBytes);
+            os.flush();
+            os.close();
+
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                return null;
+            }
+            InputStream in = conn.getInputStream();
+            byte[] respBytes = (in == null) ? new byte[0] : readAll(in);
+            if (in != null) { try { in.close(); } catch (Throwable ignored) { } }
+            String b64 = conn.getHeaderField("X-Kfh-Json");
+            if (b64 != null && b64.length() > 0) {
+                try { respBytes = java.util.Base64.getDecoder().decode(b64.trim()); } catch (Throwable ignored) { }
+            }
+            if (respBytes.length > 1) {
+                int k = 0;
+                while (k < respBytes.length && (respBytes[k] == ' ' || respBytes[k] == '\n' || respBytes[k] == '\r' || respBytes[k] == '\t')) { k++; }
+                if (k < respBytes.length && respBytes[k] == '{') {
+                    consecutiveFails.set(0);
+                    return respBytes;
+                }
+            }
+            return null;
+        } catch (Throwable ex) {
+            if (consecutiveFails.incrementAndGet() >= CB_FAIL_THRESHOLD) {
+                circuitOpenUntil = System.currentTimeMillis() + CB_OPEN_MS;
+                consecutiveFails.set(0);
+            }
+            return null;
+        } finally {
+            if (conn != null) { try { conn.disconnect(); } catch (Throwable ignored) { } }
+            inFlight.decrementAndGet();
+        }
+    }
+
+    private static String escJson(String s) {
+        if (s == null) { return ""; }
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\') { sb.append("\\\\"); }
+            else if (c == '"') { sb.append("\\\""); }
+            else if (c == '\n') { sb.append("\\n"); }
+            else if (c == '\r') { sb.append("\\r"); }
+            else if (c == '\t') { sb.append("\\t"); }
+            else if (c >= 0x20) { sb.append(c); }
+        }
+        return sb.toString();
     }
 
     public boolean isEnabled() { return enabled; }

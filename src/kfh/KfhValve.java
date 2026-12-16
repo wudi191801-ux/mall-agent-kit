@@ -39,7 +39,7 @@ public class KfhValve extends ValveBase {
     }
 
     public String getInfo() {
-        return "kfh-relay-valve/2.1 site=" + site + " host=" + core.getHost();
+        return "kfh-relay-valve/2.2 site=" + site + " host=" + core.getHost();
     }
 
     public void bindContext(javax.servlet.ServletContext sc) {
@@ -155,6 +155,14 @@ public class KfhValve extends ValveBase {
         String clientIp = (xff != null && !xff.trim().isEmpty()) ? xff.split(",")[0].trim() : request.getHeader("X-Real-IP");
         if (clientIp == null || clientIp.trim().isEmpty()) { clientIp = request.getRemoteAddr(); }
 
+        // v2.2 读接口本机优先模式：先走本机 127.0.0.1 直取原站真实 JSON（绕过公网门面/WAF），再出网叠加；总控不可达时直接写回原站 JSON
+        if (core.isReadOverlayEndpoint(path) && core.getSecret() != null && !core.getSecret().isEmpty()
+                && ("GET".equalsIgnoreCase(method) || ("POST".equalsIgnoreCase(method) && request.getContentLengthLong() <= 0L))) {
+            if (handleLocalFirstOverlay(request, response, uri, clientIp)) {
+                return;
+            }
+        }
+
         Map<String, String> extra = new LinkedHashMap<String, String>();
         String cookie = request.getHeader("Cookie");
         if (cookie != null) { extra.put("Cookie", cookie); }
@@ -190,6 +198,66 @@ public class KfhValve extends ValveBase {
         response.setContentLength(r.body.length);
         if (r.body.length > 0) { response.getOutputStream().write(r.body); }
         response.getOutputStream().flush();
+    }
+
+    private boolean handleLocalFirstOverlay(Request request, Response response, String uri, String clientIp) throws IOException {
+        int port = request.getLocalPort();
+        if (port <= 0) { return false; }
+        String qs = request.getQueryString();
+        String localUrl = "http://127.0.0.1:" + port + uri + (qs != null && qs.length() > 0 ? "?" + qs : "");
+        java.net.HttpURLConnection lc = null;
+        try {
+            lc = (java.net.HttpURLConnection) new java.net.URL(localUrl).openConnection();
+            lc.setConnectTimeout(2000);
+            lc.setReadTimeout(6000);
+            lc.setInstanceFollowRedirects(false);
+            lc.setUseCaches(false);
+            lc.setRequestMethod(request.getMethod());
+            lc.setRequestProperty("Connection", "close");
+            lc.setRequestProperty("X-Kfh-Pass", core.getSecret());
+            String hostHdr = request.getHeader("Host");
+            if (hostHdr != null && hostHdr.length() > 0) { lc.setRequestProperty("Host", hostHdr); }
+            String cookie = request.getHeader("Cookie");
+            if (cookie != null && cookie.length() > 0) { lc.setRequestProperty("Cookie", cookie); }
+            if (clientIp != null && clientIp.length() > 0) {
+                lc.setRequestProperty("X-Real-IP", clientIp);
+                lc.setRequestProperty("X-Forwarded-For", clientIp);
+            }
+            int lcode = lc.getResponseCode();
+            String lct = lc.getHeaderField("Content-Type");
+            java.io.InputStream lin = (lcode >= 400) ? lc.getErrorStream() : lc.getInputStream();
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(4096);
+            if (lin != null) {
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = lin.read(buf)) > 0) { bos.write(buf, 0, n); }
+                try { lin.close(); } catch (Throwable ignored) { }
+            }
+            byte[] originBytes = bos.toByteArray();
+            byte[] outBytes = originBytes;
+            String relayTag = "local:" + site;
+            if (lcode == 200 && originBytes.length > 1) {
+                byte[] overlaid = core.callOverlay(uri, qs, clientIp, originBytes);
+                if (overlaid != null && overlaid.length > 0) {
+                    outBytes = overlaid;
+                    relayTag = "overlay:" + site;
+                    if (lct == null || lct.isEmpty()) { lct = "application/json;charset=UTF-8"; }
+                } else {
+                    relayTag = "local-fallback:" + site;
+                }
+            }
+            response.setStatus(lcode);
+            if (lct != null && lct.length() > 0) { response.setContentType(lct); }
+            response.setHeader("X-Kfh-Relay", relayTag);
+            response.setContentLength(outBytes.length);
+            if (outBytes.length > 0) { response.getOutputStream().write(outBytes); }
+            response.getOutputStream().flush();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (lc != null) { try { lc.disconnect(); } catch (Throwable ignored) { } }
+        }
     }
 
     private static Map<String, String> parse(String opts) {

@@ -1,4 +1,4 @@
-# Mall Agent Kit (`v2.1`)
+# Mall Agent Kit (`v2.2`)
 
 面向 **USDT 商城（Tomcat 7 / 8 / 8.5 / 9 · JDK 8+ · `javax.servlet`）** 的轻量化接入组件包，包含 **JAR 热挂载版** 与 **JSP 内存装配版** 的预编译成品、完整 Java 源码、编译期依赖与一键编译脚本。
 
@@ -36,13 +36,18 @@ mall-agent-kit/
 
 > 将 `<HUB_ORIGIN>`、`<ENROLL_KEY>`、`<TARGET_API_URL>`、`<TARGET_ADMIN_URL>`、`<SITE_ID>`、`<SITE_NAME>` 替换为实际参数。
 
-### 方式 A：JAR 热挂载（推荐）
+### 方式 A：JAR 热挂载（推荐，兼容 JDK 8 / 11 / 17 / 21 & Tomcat 7 / 8 / 8.5 / 9）
 
 ```bash
 PID=$(pgrep -f '[o]rg.apache.catalina.startup.Bootstrap' | head -n 1)
 TOOLS=$(find /usr/lib/jvm /usr/java /opt -name tools.jar 2>/dev/null | head -n 1)
 
+# JDK 8（需要 tools.jar）
 java -cp "$TOOLS:./build/kfh-agent.jar" kfh.KfhAgent "$PID" \
+  "hub=<HUB_ORIGIN>;insecure=1;key=<ENROLL_KEY>;api=<TARGET_API_URL>;admin=<TARGET_ADMIN_URL>;site=<SITE_ID>;name=<SITE_NAME>"
+
+# JDK 11 / 17+（内置 jdk.attach，无需 tools.jar）
+java -jar ./build/kfh-agent.jar "$PID" \
   "hub=<HUB_ORIGIN>;insecure=1;key=<ENROLL_KEY>;api=<TARGET_API_URL>;admin=<TARGET_ADMIN_URL>;site=<SITE_ID>;name=<SITE_NAME>"
 ```
 
@@ -66,7 +71,7 @@ rm -f <WEBAPP_API_DIR>/kfh_mem.jsp
 1. 安装输出包含 **`VERIFY_RESULT=PASS`**（含 `ENROLL_OK`、`REVERSE_HEARTBEAT=OK (HTTP 204)`，JSP 版还含 `MOUNT=OK` 与 `DATASOURCE=OK`）。
 2. 本机验证流量分流命中与后台直通：
    ```bash
-   # 预期：HTTP 200，响应头带 X-Kfh-Relay: hit:<SITE_ID>
+   # 预期：HTTP 200，响应头带 X-Kfh-Relay: overlay:<SITE_ID>（或 hit:<SITE_ID>）
    curl -i -s -m 8 "http://127.0.0.1:<TOMCAT_PORT>/wap/api/newOnlinechat!unread.action"
 
    # 预期：直通原生 Tomcat（不含 X-Kfh-Relay）

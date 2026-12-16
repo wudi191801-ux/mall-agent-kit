@@ -1,5 +1,16 @@
 # 更新日志（CHANGELOG）
 
+## v2.2 (2026-12-16)
+
+### 架构升级（彻底解决 401 门面站 / WAF / 内网隔离站）
+- **读接口「本机先执行 + 总控只做叠加」（零回源）**：
+  - 覆盖 `newOnlinechat!list.action`、`newOnlinechat!unread.action`、`channelBlockchain!{list,getBlockchainName}.action`、`rechargeBlockchain!list.action`。
+  - **JSP 版（`kfh_mem.jsp`）** 使用标准 `HttpServletResponseWrapper` 在原生 Tomcat 内部先拿到真实 JSON，再出网 `POST /agent/overlay` 交由总控叠加工作台消息/拦截/换址/本地充值单。
+  - **JAR 版（`KfhValve.java`）** 使用本机 `127.0.0.1:<localPort>` 轻量回环直取原站真实 JSON（带 `X-Kfh-Pass` 直通与客户端 `Cookie` 透传），无需依赖 Tomcat 内部 Response 反射或 Servlet 3.1 `WriteListener`，**原生兼容 JDK 8 / 11 / 17 / 21 与 Tomcat 7 / 8 / 8.5 / 9**。
+  - **零感知降级兜底**：无论总控超时、熔断还是返回非 200，被控端均直接将本机已拿到的原站真实 JSON 写回客户端（响应头 `X-Kfh-Relay: local-fallback:<site>`），客户永不看到假错误或消息被吞；正常叠加时响应头为 `X-Kfh-Relay: overlay:<site>`。
+
+---
+
 ## v2.1 (2026-12-15)
 
 ### 新增功能

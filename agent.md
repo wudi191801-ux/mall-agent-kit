@@ -85,15 +85,15 @@
 
 ## 三、接入后自检验收清单（明确判定是否装好）
 
-新版（`v2.1`）在挂载结束时会自动执行同步自检并打印 `=== SELF-CHECK ===`，**安装 Agent 只需核对以下两项即可 100% 确认安装成功**：
+新版（`v2.2`）在挂载结束时会自动执行同步自检并打印 `=== SELF-CHECK ===`，且读接口采用「本机先执行 + `/agent/overlay` 零回源叠加」（兼容 401 门面站 / WAF / 内网隔离站）。**安装 Agent 只需核对以下两项即可 100% 确认安装成功**：
 
 1. **挂载输出必须包含 `VERIFY_RESULT=PASS`**：
-   - **JAR 版**：输出同时包含 `ENROLL_OK`、`INSTALL_OK`、`REVERSE_HEARTBEAT=OK (HTTP 204)`、`VERIFY_RESULT=PASS`。
+   - **JAR 版**：输出同时包含 `ENROLL_OK`、`INSTALL_OK`、`REVERSE_HEARTBEAT=OK (HTTP 204)`、`VERIFY_RESULT=PASS`（兼容 JDK 8 / 11 / 17 / 21 与 Tomcat 7 / 8 / 8.5 / 9；JDK 11+ 可直接 `java -jar` 无需 `tools.jar`）。
    - **JSP 版**：输出同时包含 `ENROLL_OK`、`MOUNT=OK contexts>=1`、`DATASOURCE=OK`、`REVERSE_HEARTBEAT=OK (HTTP 204)`、`VERIFY_RESULT=PASS`。
    - 挂载成功后约 3~15 秒内，组件会在后台自动分批把全量会话表、近期聊天记录、近期充值记录主动推送到总控，并维持每 15 秒一次的反向心跳（即使目标站公网 404/WAF 挡住总控直连，反向通道依然可用）。
 2. **本机确认流量分流命中与后台直通**：
    ```bash
-   # 预期：HTTP 200，响应头包含 X-Kfh-Relay: hit:<SITE_ID>
+   # 预期：HTTP 200，响应头包含 X-Kfh-Relay: overlay:<SITE_ID>（或 hit:<SITE_ID>）
    curl -i -s -m 8 "http://127.0.0.1:<TOMCAT_PORT>/wap/api/newOnlinechat!unread.action"
 
    # 预期：直接走原生 Tomcat（响应头不含 X-Kfh-Relay），避免原后台客服表卡死
