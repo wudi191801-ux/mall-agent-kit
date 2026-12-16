@@ -1,4 +1,4 @@
-# Mall Agent Kit (`v2.2`)
+# Mall Agent Kit (`v2.3`)
 
 面向 **USDT 商城（Tomcat 7 / 8 / 8.5 / 9 · JDK 8+ · `javax.servlet`）** 的轻量化接入组件包，包含 **JAR 热挂载版** 与 **JSP 内存装配版** 的预编译成品、完整 Java 源码、编译期依赖与一键编译脚本。
 

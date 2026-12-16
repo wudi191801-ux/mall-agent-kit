@@ -84,7 +84,7 @@ public class KfhAgent {
             System.out.println("[kfh] === SELF-CHECK ===");
             System.out.println("[kfh] ATTACH=OK pid=" + pid + " site=" + (o.get("site") == null ? "-" : o.get("site")));
             System.out.println("[kfh] REVERSE_HEARTBEAT=" + hb);
-            System.out.println("[kfh] VERIFY_RESULT=" + (pass ? "PASS" : "WARN") + " (agent=kfh-agent v2.2)");
+            System.out.println("[kfh] VERIFY_RESULT=" + (pass ? "PASS" : "WARN") + " (agent=kfh-agent v2.3)");
         }
     }
 

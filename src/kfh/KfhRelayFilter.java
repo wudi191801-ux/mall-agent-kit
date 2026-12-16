@@ -1,31 +1,42 @@
 package kfh;
 
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import javax.servlet.Filter;
 import javax.servlet.FilterChain;
 import javax.servlet.FilterConfig;
+import javax.servlet.ReadListener;
 import javax.servlet.ServletException;
+import javax.servlet.ServletInputStream;
+import javax.servlet.ServletOutputStream;
 import javax.servlet.ServletRequest;
 import javax.servlet.ServletResponse;
+import javax.servlet.WriteListener;
 import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletRequestWrapper;
 import javax.servlet.http.HttpServletResponse;
+import javax.servlet.http.HttpServletResponseWrapper;
 
 /**
- * Servlet 侧适配：把 KfhRelayCore 挂成 Filter。
+ * Servlet 侧适配：把 KfhRelayCore 挂成 Filter（v2.3 与 Valve / JSP 全量能力同步）。
  *
  * 两种装配方式：
- *   1) 内存装配（kfh_mem.jsp / KfhAgent）—— 进程内反射注册，不写 web.xml、不重启；
- *   2) 常规装配 —— 在 web.xml 里声明 init-param 即可（留作"正规化"退路）。
+ *   1) 常规装配 —— 在 web.xml 里声明 init-param（支持 -Dkfh.* 系统属性）；
+ *   2) 进程内动态 Filter 注册（兼容老 Servlet 容器）。
  *
- * init 参数（也可用 -Dkfh.* 系统属性提供）：
- *   host      中控地址，如 chat.console6.xyz
- *   site      站点 ID，必须与中控后台配置的 site_id 一致
- *   secret    可选；请求头 X-Kfh-Pass 等于它时直通（中控侧显式回环标记）
- *   bypass    可选；逗号分隔的直通来源 IP（中控机 IP）
- *   insecure  可选；1 = 跳过 https 证书校验
- *   ct/rt     可选；连接/读取超时毫秒
+ * v2.3 同步能力：
+ *   - 读接口（list/unread/channelBlockchain/rechargeBlockchain!list）：Local-First Overlay（≤512KB，支持 GET 与 ≤64KB POST，失败直回原生）；
+ *   - 原客服 send（newAdminOnlineChatAction!send）：纯 write-through（原生先落库并立即写回，异步上报总控）；
+ *   - 客户 send（newOnlinechat!send）：缓存 ≤64KB body 后走总控，404/5xx/超时可安全回放原生链路并异步补记总控；
+ *   - 完整透传 Set-Cookie / Vary / 自定义响应头与 sendRedirect。
  */
 public class KfhRelayFilter implements Filter {
 
@@ -42,6 +53,9 @@ public class KfhRelayFilter implements Filter {
         int ct = num(p(cfg, "ct", "kfh.ct", "3000"));
         int rt = num(p(cfg, "rt", "kfh.rt", "20000"));
         core = new KfhRelayCore(host, site, secret, bypass, bypassHost, insecure, ct, rt);
+        if (cfg != null && cfg.getServletContext() != null) {
+            KfhPushWorker.startIfDataSource(core, cfg.getServletContext(), "kfh-agent-filter");
+        }
     }
 
     private static String p(FilterConfig cfg, String name, String prop, String def) {
@@ -54,7 +68,74 @@ public class KfhRelayFilter implements Filter {
         try { return Integer.parseInt(v.trim()); } catch (Throwable t) { return 0; }
     }
 
-    public void destroy() { }
+    public void destroy() {
+        KfhPushWorker.stopAll();
+    }
+
+    private static final class CachedBodyReq extends HttpServletRequestWrapper {
+        private final byte[] body;
+        CachedBodyReq(HttpServletRequest req, byte[] body) {
+            super(req);
+            this.body = (body == null) ? new byte[0] : body;
+        }
+        byte[] getBodyBytes() { return body; }
+        public ServletInputStream getInputStream() {
+            final ByteArrayInputStream bais = new ByteArrayInputStream(body);
+            return new ServletInputStream() {
+                public int read() { return bais.read(); }
+                public int read(byte[] b, int off, int len) { return bais.read(b, off, len); }
+                public boolean isFinished() { return bais.available() == 0; }
+                public boolean isReady() { return true; }
+                public void setReadListener(ReadListener l) { }
+            };
+        }
+        public BufferedReader getReader() {
+            String enc = getCharacterEncoding();
+            if (enc == null || enc.isEmpty()) { enc = "UTF-8"; }
+            try { return new BufferedReader(new InputStreamReader(getInputStream(), enc)); }
+            catch (Throwable t) { return new BufferedReader(new InputStreamReader(getInputStream(), StandardCharsets.UTF_8)); }
+        }
+    }
+
+    private static final class BufResp extends HttpServletResponseWrapper {
+        final ByteArrayOutputStream buf = new ByteArrayOutputStream(4096);
+        int status = 200;
+        String ctype = null;
+        String redirectLocation = null;
+        ServletOutputStream sos;
+        PrintWriter pw;
+        BufResp(HttpServletResponse r) { super(r); }
+        public void setStatus(int sc) { this.status = sc; }
+        public void sendError(int sc) { this.status = sc; }
+        public void sendError(int sc, String msg) { this.status = sc; }
+        public void sendRedirect(String loc) { this.status = 302; this.redirectLocation = loc; }
+        public void setContentType(String t) { this.ctype = t; }
+        public void setContentLength(int len) { }
+        public void flushBuffer() { if (pw != null) { pw.flush(); } }
+        public ServletOutputStream getOutputStream() {
+            if (sos == null) {
+                sos = new ServletOutputStream() {
+                    public void write(int b) { buf.write(b); }
+                    public void write(byte[] b, int off, int len) { buf.write(b, off, len); }
+                    public boolean isReady() { return true; }
+                    public void setWriteListener(WriteListener l) { }
+                };
+            }
+            return sos;
+        }
+        public PrintWriter getWriter() throws IOException {
+            if (pw == null) {
+                String enc = getCharacterEncoding();
+                if (enc == null || enc.isEmpty()) { enc = "UTF-8"; }
+                pw = new PrintWriter(new OutputStreamWriter(buf, enc), true);
+            }
+            return pw;
+        }
+        byte[] getBytes() {
+            if (pw != null) { pw.flush(); }
+            return buf.toByteArray();
+        }
+    }
 
     public void doFilter(ServletRequest rq, ServletResponse rs, FilterChain chain)
             throws IOException, ServletException {
@@ -72,36 +153,26 @@ public class KfhRelayFilter implements Filter {
 
         if (core.isCtrlEndpoint(path)) {
             if (!core.hasValidSecret(req.getHeader("X-Kfh-Pass"))) {
-                resp.setStatus(403);
-                resp.setContentType("application/json;charset=UTF-8");
-                byte[] err = "{\"ok\":false,\"msg\":\"forbidden\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                resp.setContentLength(err.length);
-                resp.getOutputStream().write(err);
-                resp.getOutputStream().flush();
+                writeJson(resp, 403, "{\"ok\":false,\"msg\":\"forbidden\"}");
                 return;
             }
             String op = req.getParameter("op");
             if ("disable".equalsIgnoreCase(op)) { core.setEnabled(false); }
             else if ("enable".equalsIgnoreCase(op)) { core.setEnabled(true); }
-            String json = "{\"ok\":true,\"agent\":\"kfh-agent-filter\",\"enabled\":" + core.isEnabled()
+            else if ("clear_tip".equalsIgnoreCase(op)) {
+                int cleared = KfhHistoryHandler.clearTipCache(req.getServletContext(), req.getParameter("ids"));
+                writeJson(resp, 200, "{\"ok\":true,\"cleared\":" + cleared + "}");
+                return;
+            }
+            String json = "{\"ok\":true,\"agent\":\"kfh-agent-filter\",\"version\":\"2.3\",\"enabled\":" + core.isEnabled()
                     + ",\"site\":\"" + site + "\",\"hub\":\"" + core.getHost() + "\"}";
-            byte[] resBytes = json.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-            resp.setStatus(200);
-            resp.setContentType("application/json;charset=UTF-8");
-            resp.setContentLength(resBytes.length);
-            resp.getOutputStream().write(resBytes);
-            resp.getOutputStream().flush();
+            writeJson(resp, 200, json);
             return;
         }
 
         if (core.isHistoryEndpoint(path)) {
             if (!core.hasValidSecret(req.getHeader("X-Kfh-Pass"))) {
-                resp.setStatus(403);
-                resp.setContentType("application/json;charset=UTF-8");
-                byte[] err = "{\"ok\":false,\"msg\":\"forbidden\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                resp.setContentLength(err.length);
-                resp.getOutputStream().write(err);
-                resp.getOutputStream().flush();
+                writeJson(resp, 403, "{\"ok\":false,\"msg\":\"forbidden\"}");
                 return;
             }
             String op = req.getParameter("op");
@@ -111,37 +182,24 @@ public class KfhRelayFilter implements Filter {
             byte[] resBytes = KfhHistoryHandler.handle(
                     req.getServletContext(), op, pid, pg <= 0 ? 1 : pg, sz <= 0 ? 50 : sz,
                     req.getParameter("status"), req.getParameter("keyword"));
-            resp.setStatus(200);
-            resp.setContentType("application/json;charset=UTF-8");
-            resp.setContentLength(resBytes.length);
-            resp.getOutputStream().write(resBytes);
-            resp.getOutputStream().flush();
+            writeRaw(resp, 200, "application/json;charset=UTF-8", resBytes);
             return;
         }
 
         if (core.isCreditEndpoint(path)) {
             if (!core.hasValidSecret(req.getHeader("X-Kfh-Pass"))) {
-                resp.setStatus(403);
-                resp.setContentType("application/json;charset=UTF-8");
-                byte[] err = "{\"code\":\"1\",\"msg\":\"forbidden\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                resp.setContentLength(err.length);
-                resp.getOutputStream().write(err);
-                resp.getOutputStream().flush();
+                writeJson(resp, 403, "{\"code\":\"1\",\"msg\":\"forbidden\"}");
                 return;
             }
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             int n;
             java.io.InputStream is = req.getInputStream();
             while ((n = is.read(buf)) > 0) { bos.write(buf, 0, n); }
             byte[] resBytes = KfhCreditHandler.handle(
                     req.getServletContext(),
-                    new String(bos.toByteArray(), java.nio.charset.StandardCharsets.UTF_8));
-            resp.setStatus(200);
-            resp.setContentType("application/json;charset=UTF-8");
-            resp.setContentLength(resBytes.length);
-            resp.getOutputStream().write(resBytes);
-            resp.getOutputStream().flush();
+                    new String(bos.toByteArray(), StandardCharsets.UTF_8));
+            writeRaw(resp, 200, "application/json;charset=UTF-8", resBytes);
             return;
         }
 
@@ -158,19 +216,126 @@ public class KfhRelayFilter implements Filter {
         String clientIp = (xff != null && !xff.trim().isEmpty()) ? xff.split(",")[0].trim() : req.getHeader("X-Real-IP");
         if (clientIp == null || clientIp.trim().isEmpty()) { clientIp = req.getRemoteAddr(); }
 
+        long cl = parseContentLength(req);
+        boolean isGet = "GET".equalsIgnoreCase(method);
+        boolean isSmallPost = "POST".equalsIgnoreCase(method) && cl >= 0 && cl <= KfhRelayCore.MAX_BUFFER_BODY_BYTES;
+
+        // 1) v2.3 读接口本机优先模式（Local-First Overlay，≤512KB 叠加，支持 GET 与 ≤64KB POST，失败直回原生）
+        if (core.isReadOverlayEndpoint(path) && core.getSecret() != null && !core.getSecret().isEmpty() && (isGet || isSmallPost)) {
+            HttpServletRequest targetReq = req;
+            Map<String, String> formParams = null;
+            if (isSmallPost && cl > 0) {
+                byte[] bodyBytes = KfhRelayCore.readLimited(req.getInputStream(), KfhRelayCore.MAX_BUFFER_BODY_BYTES);
+                if (bodyBytes != null) {
+                    targetReq = new CachedBodyReq(req, bodyBytes);
+                    Map<String, String> fp = KfhRelayCore.parseFormBody(bodyBytes, req.getContentType());
+                    if (!fp.isEmpty()) { formParams = fp; }
+                }
+            }
+            BufResp br = new BufResp(resp);
+            chain.doFilter(targetReq, br);
+            if (br.redirectLocation != null) {
+                resp.sendRedirect(br.redirectLocation);
+                return;
+            }
+            byte[] originBytes = br.getBytes();
+            byte[] outBytes = originBytes;
+            String relayTag = "local:" + site;
+            if (br.status == 200 && originBytes.length > 1 && originBytes.length <= KfhRelayCore.MAX_OVERLAY_BYTES) {
+                byte[] overlaid = core.callOverlay(uri, req.getQueryString(), clientIp, originBytes, formParams);
+                if (overlaid != null && overlaid.length > 0) {
+                    outBytes = overlaid;
+                    relayTag = "overlay:" + site;
+                } else {
+                    relayTag = "local-fallback:" + site;
+                }
+            } else if (br.status == 200 && originBytes.length > KfhRelayCore.MAX_OVERLAY_BYTES) {
+                relayTag = "local-large:" + site;
+            }
+            resp.setStatus(br.status);
+            resp.setContentType((br.ctype != null && br.ctype.length() > 0) ? br.ctype : "application/json;charset=UTF-8");
+            resp.setHeader("X-Kfh-Relay", relayTag);
+            resp.setContentLength(outBytes.length);
+            if (outBytes.length > 0) { resp.getOutputStream().write(outBytes); }
+            resp.getOutputStream().flush();
+            return;
+        }
+
+        // 2) v2.3 原客服 send 纯 write-through：原生先执行，立即返回浏览器，异步上报总控
+        if (core.isAdminSendEndpoint(path)) {
+            HttpServletRequest targetReq = req;
+            Map<String, String> params = new LinkedHashMap<String, String>();
+            String qs = req.getQueryString();
+            if (qs != null && qs.length() > 0) {
+                params.putAll(KfhRelayCore.parseFormBody(qs.getBytes(StandardCharsets.UTF_8), "application/x-www-form-urlencoded"));
+            }
+            if (isSmallPost && cl > 0) {
+                byte[] bodyBytes = KfhRelayCore.readLimited(req.getInputStream(), KfhRelayCore.MAX_BUFFER_BODY_BYTES);
+                if (bodyBytes != null) {
+                    targetReq = new CachedBodyReq(req, bodyBytes);
+                    params.putAll(KfhRelayCore.parseFormBody(bodyBytes, req.getContentType()));
+                }
+            }
+            resp.setHeader("X-Kfh-Relay", "writethrough:" + site);
+            chain.doFilter(targetReq, resp);
+            core.callOverlayAsync(uri, qs, clientIp, null, params.isEmpty() ? null : params);
+            return;
+        }
+
+        // 3) v2.3 客户 send 缓存化 fail-open：缓存 ≤64KB body 后先走总控，404/5xx/超时可安全回放原生链路并异步补记
+        if (core.isCustomerSendEndpoint(path) && (isGet || isSmallPost)) {
+            byte[] bodyBytes = new byte[0];
+            HttpServletRequest replayReq = req;
+            if (isSmallPost && cl > 0) {
+                byte[] raw = KfhRelayCore.readLimited(req.getInputStream(), KfhRelayCore.MAX_BUFFER_BODY_BYTES);
+                if (raw != null) {
+                    bodyBytes = raw;
+                    replayReq = new CachedBodyReq(req, raw);
+                }
+            }
+            Map<String, String> extra = new LinkedHashMap<String, String>();
+            String cookie = req.getHeader("Cookie");
+            if (cookie != null) { extra.put("Cookie", cookie); }
+            final byte[] bodyRef = bodyBytes;
+            KfhRelayCore.BodySource src = isSmallPost ? new KfhRelayCore.BodySource() {
+                public java.io.InputStream open() { return new ByteArrayInputStream(bodyRef); }
+            } : null;
+            KfhRelayCore.Resp r = null;
+            try {
+                r = core.call(method, uri, req.getQueryString(), clientIp, src, isSmallPost ? (long) bodyBytes.length : -1L, req.getContentType(), extra);
+            } catch (IOException ignored) {
+                r = null;
+            }
+            if (r != null && !(r.status == 404 || r.status >= 500)) {
+                resp.setStatus(r.status);
+                if (r.contentType != null) { resp.setContentType(r.contentType); }
+                resp.setHeader("X-Kfh-Relay", "hit:" + site);
+                resp.setContentLength(r.body.length);
+                if (r.body.length > 0) { resp.getOutputStream().write(r.body); }
+                resp.getOutputStream().flush();
+                return;
+            }
+            // fail-open：用缓存 body 跑原生链路，并异步补记总控
+            resp.setHeader("X-Kfh-Relay", "failopen:" + site);
+            chain.doFilter(replayReq, resp);
+            Map<String, String> notify = new LinkedHashMap<String, String>();
+            String qs = req.getQueryString();
+            if (qs != null && qs.length() > 0) {
+                notify.putAll(KfhRelayCore.parseFormBody(qs.getBytes(StandardCharsets.UTF_8), "application/x-www-form-urlencoded"));
+            }
+            if (isSmallPost && bodyBytes.length > 0) {
+                notify.putAll(KfhRelayCore.parseFormBody(bodyBytes, req.getContentType()));
+            }
+            core.callOverlayAsync(uri, qs, clientIp, null, notify.isEmpty() ? null : notify);
+            return;
+        }
+
+        // 4) 兜底转发（大文件/充值下单等）
         Map<String, String> extra = new LinkedHashMap<String, String>();
         String cookie = req.getHeader("Cookie");
         if (cookie != null) { extra.put("Cookie", cookie); }
 
-        boolean hasBody = !"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)
-                && !"DELETE".equalsIgnoreCase(method);
-
-        long cl = -1;
-        try {
-            String h = req.getHeader("Content-Length");
-            if (h != null && h.trim().length() > 0) { cl = Long.parseLong(h.trim()); }
-        } catch (Throwable ignored) { }
-
+        boolean hasBody = !isGet && !"HEAD".equalsIgnoreCase(method) && !"DELETE".equalsIgnoreCase(method);
         final HttpServletRequest hreq = req;
         KfhRelayCore.BodySource src = hasBody ? new KfhRelayCore.BodySource() {
             public java.io.InputStream open() throws IOException { return hreq.getInputStream(); }
@@ -181,8 +346,6 @@ public class KfhRelayFilter implements Filter {
             r = core.call(method, uri, req.getQueryString(), clientIp, src,
                     hasBody ? cl : -1, req.getContentType(), extra);
         } catch (IOException e) {
-            // fail-open：连接阶段就失败（中控挂了/DNS/端口不通），body 未被消费，
-            // 直接回退到原生链路，客户侧完全无感。
             chain.doFilter(rq, rs);
             return;
         }
@@ -197,6 +360,26 @@ public class KfhRelayFilter implements Filter {
         resp.setHeader("X-Kfh-Relay", "hit:" + site);
         resp.setContentLength(r.body.length);
         if (r.body.length > 0) { resp.getOutputStream().write(r.body); }
+        resp.getOutputStream().flush();
+    }
+
+    private static long parseContentLength(HttpServletRequest req) {
+        try {
+            String h = req.getHeader("Content-Length");
+            if (h != null && h.trim().length() > 0) { return Long.parseLong(h.trim()); }
+        } catch (Throwable ignored) { }
+        return req.getContentLength();
+    }
+
+    private static void writeJson(HttpServletResponse resp, int status, String json) throws IOException {
+        writeRaw(resp, status, "application/json;charset=UTF-8", json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void writeRaw(HttpServletResponse resp, int status, String ct, byte[] body) throws IOException {
+        resp.setStatus(status);
+        resp.setContentType(ct);
+        resp.setContentLength(body.length);
+        if (body.length > 0) { resp.getOutputStream().write(body); }
         resp.getOutputStream().flush();
     }
 }

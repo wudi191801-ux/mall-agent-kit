@@ -1,5 +1,23 @@
 # 更新日志（CHANGELOG）
 
+## v2.3 (2026-12-16)
+
+### 核心修复与全路线同步
+- **JAR 回环异常兜底修正（`KfhValve.java`）**：`handleLocalFirstOverlay` 失败或抛异常时**直接回退原生 `getNext().invoke()`**，绝不再落回旧版 v2.1 hub-first 分流路径。
+- **`send` 写接口全面加固（`KfhValve.java`、`KfhRelayFilter.java`、`kfh_mem.jsp`）**：
+  - **原客服发消息（`newAdminOnlineChatAction!send.action`）改为纯 write-through**：原生 Tomcat 先落库并立即写回浏览器（响应头 `X-Kfh-Relay: writethrough:<site>`，零转圈/零门面 401 风险），同时后台守护线程池异步 `POST /agent/overlay` 同步记录到总控并触发换址/审核规则。
+  - **客户发消息（`newOnlinechat!send.action`）缓存化 fail-open**：对 ≤64KB 的 POST body 先缓存到内存，优先走总控以保证接管/AI 拦截生效；若总控不可达/熔断或返回 404/5xx，直接用缓存 body 回放原生 Tomcat（响应头 `X-Kfh-Relay: failopen:<site>`）并异步通知总控补记，彻底杜绝门面机吞消息。
+  - **读接口支持带 body 的小 POST（≤64KB）**：`list` / `unread` / `channelBlockchain` / `rechargeBlockchain!list` 的 POST-with-body 请求同样进入 Local-First Overlay。
+- **`KfhRelayFilter` 全面同步 v2.3**：原 Filter 路线不再停留在 v2.1，完整同步 Local-First Overlay、原客服 write-through、客户 send 缓存化 fail-open、`KfhPushWorker` 推送与反向心跳，以及 `BufResp.sendRedirect` 覆写。
+- **JAR 回环请求头 & 响应头完整透传（`KfhValve.java`）**：
+  - 请求侧透传全部端到端请求头（`Authorization`、`Token`、`Cookie`、自定义头等，自动过滤 hop-by-hop 头），兼容 Header 鉴权型商城分支；
+  - 响应侧回传原生 `Set-Cookie`、`Vary`、`Cache-Control` 及自定义头，避免会话刷新 Cookie 丢失。
+- **Overlay 体积上限与 chunked POST 边界保护**：
+  - 响应体超过 `512KB` 时跳过叠加直接回原生（`X-Kfh-Relay: local-large:<site>`），避免大消息列表轮询造成带宽风暴；
+  - `Content-Length < 0`（chunked POST）不再误判为无 body 放进 local-first。
+
+---
+
 ## v2.2 (2026-12-16)
 
 ### 架构升级（彻底解决 401 门面站 / WAF / 内网隔离站）

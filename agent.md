@@ -10,14 +10,15 @@
 
 - `build/kfh-agent.jar`：预编译成品 JAR（适配 Tomcat 7 / 8 / 8.5 / 9，`javax.servlet`，JDK 8+）。
 - `kfh_mem.jsp`：单文件 JSP 内存装配版（与 JAR 版功能同步，无需落盘 JAR，适合不便使用 Attach/启动参数的环境）。
-- `src/kfh/`：JAR 版完整 Java 源码（共 7 个文件）：
+- `src/kfh/`：JAR 版完整 Java 源码（共 8 个文件）：
   - `KfhAgent.java`：入口（支持 `main` 动态 Attach、`premain` 启动参数挂载、`agentmain` 热加载与 `act=del` 卸载；`premain` 会持续扫描 90s 以覆盖慢启动多 Context）。
   - `KfhEnroll.java`：挂载前向总控 `/agent/register` 完成握手校验并获取一机一密 `secret`（校验失败直接中止，不触碰目标 JVM）。
-  - `KfhValve.java`：Tomcat Context Pipeline Valve 适配器，分发控制/历史/上分端点与流量转发。
-  - `KfhRelayFilter.java`：Servlet Filter 适配器（常规/内存 Filter 路线备用）。
-  - `KfhRelayCore.java`：核心路由正则、回环防护、并发上限（`MAX_IN_FLIGHT=32`）、熔断器（连续失败 3 次熔断 15s 自动 fail-open）与 HTTP 转发。
+  - `KfhValve.java`：Tomcat Context Pipeline Valve 适配器，分发控制/历史/上分端点、Local-First 读叠加（完整透传端到端请求/响应头）、原客服 write-through 与客户 send 缓存化 fail-open。
+  - `KfhRelayFilter.java`：Servlet Filter 适配器（常规 `web.xml` / 内存 Filter 路线，已与 Valve / JSP 同步至 v2.3 全量能力）。
+  - `KfhRelayCore.java`：核心路由正则、回环防护、并发上限（`MAX_IN_FLIGHT=32`）、熔断器（连续失败 3 次熔断 15s 自动 fail-open）、`512KB` overlay 体积上限与异步上报线程池。
   - `KfhHistoryHandler.java`：通过 Spring `DataSource` 直读原站数据库（零 `admin_token` 依赖），提供 `userlist`、`messages`、`resolve_token`、`recharges` 四类查询，时间统一格式化为 `Asia/Shanghai`。
   - `KfhCreditHandler.java`：反射定位目标站钱包/账变 Service，完成内网直连上分。
+  - `KfhPushWorker.java`：首次挂载全量分批推送 + 15s 轻量反向心跳与任务轮询。
 - `_libs/`：编译期依赖（`servlet-api.jar`、`catalina.jar`、`coyote.jar`、`tomcat-api.jar`、`tomcat-util.jar`、`tomcat-juli.jar`）。
 - `build.sh` / `build.ps1`：Linux / Windows 一键编译脚本（`-source 8 -target 8`）。
 
@@ -85,7 +86,7 @@
 
 ## 三、接入后自检验收清单（明确判定是否装好）
 
-新版（`v2.2`）在挂载结束时会自动执行同步自检并打印 `=== SELF-CHECK ===`，且读接口采用「本机先执行 + `/agent/overlay` 零回源叠加」（兼容 401 门面站 / WAF / 内网隔离站）。**安装 Agent 只需核对以下两项即可 100% 确认安装成功**：
+新版（`v2.3`）在挂载结束时会自动执行同步自检并打印 `=== SELF-CHECK ===`，读接口采用「本机先执行 + `/agent/overlay` 零回源叠加」（支持 GET 与 ≤64KB POST，响应超 512KB 自动跳过叠加），原客服发消息采用纯 write-through，客户发消息支持 ≤64KB body 缓存化 fail-open。**安装 Agent 只需核对以下两项即可 100% 确认安装成功**：
 
 1. **挂载输出必须包含 `VERIFY_RESULT=PASS`**：
    - **JAR 版**：输出同时包含 `ENROLL_OK`、`INSTALL_OK`、`REVERSE_HEARTBEAT=OK (HTTP 204)`、`VERIFY_RESULT=PASS`（兼容 JDK 8 / 11 / 17 / 21 与 Tomcat 7 / 8 / 8.5 / 9；JDK 11+ 可直接 `java -jar` 无需 `tools.jar`）。

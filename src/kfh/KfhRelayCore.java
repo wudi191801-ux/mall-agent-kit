@@ -33,6 +33,9 @@ public final class KfhRelayCore {
     /** 客户侧：api war 的 NewOnlineChatController（是否在 /wap 上下文下都能命中） */
     private static final Pattern P_CUSTOMER = Pattern.compile(
             "^/(?:wap/)?api/newOnlinechat!(?:send|list|unread)\\.action$", Pattern.CASE_INSENSITIVE);
+    /** 客户侧发消息端点 */
+    private static final Pattern P_CUSTOMER_SEND = Pattern.compile(
+            "^/(?:wap/)?api/newOnlinechat!send\\.action$", Pattern.CASE_INSENSITIVE);
     /** 原客服后台侧：admin war 的 NewAdminOnlineChatController（仅拦截 send.action，放行 getChatToken/userlist/list/unread 走原生，避免后台客服表卡死或 token 失效） */
     private static final Pattern P_ADMIN = Pattern.compile(
             "^/(?:admin/)?public/newAdminOnlineChatAction!send\\.action$", Pattern.CASE_INSENSITIVE);
@@ -51,10 +54,14 @@ public final class KfhRelayCore {
     /** 充值通道地址下发（address / 二维码可由中控按用户改写） */
     private static final Pattern P_PAYCHANNEL = Pattern.compile(
             "^/(?:wap/)?api/channelBlockchain!(?:list|getBlockchainName)\\.action$", Pattern.CASE_INSENSITIVE);
-    /** v2.2 本机先执行 + 总控只做叠加的读接口（零公网回连，彻底兼容 401 门面站/内网隔离站） */
+    /** v2.2/v2.3 本机先执行 + 总控只做叠加的读接口（零公网回连，彻底兼容 401 门面站/内网隔离站） */
     private static final Pattern P_READ_OVERLAY = Pattern.compile(
             "^/(?:wap/)?api/(?:newOnlinechat!(?:list|unread)|channelBlockchain!(?:list|getBlockchainName)|rechargeBlockchain!list)\\.action$",
             Pattern.CASE_INSENSITIVE);
+    /** overlay 响应体体积上限（512KB），超大包直接回原生避免轮询带宽风暴 */
+    public static final int MAX_OVERLAY_BYTES = 512 * 1024;
+    /** POST body 缓存上限（64KB），支持小 POST 走 local-first / buffered fail-open */
+    public static final int MAX_BUFFER_BODY_BYTES = 64 * 1024;
 
     public static final class Resp {
         public int status = 502;
@@ -151,12 +158,86 @@ public final class KfhRelayCore {
         return path != null && P_READ_OVERLAY.matcher(path).matches();
     }
 
+    public boolean isAdminSendEndpoint(String path) {
+        return path != null && P_ADMIN.matcher(path).matches();
+    }
+
+    public boolean isCustomerSendEndpoint(String path) {
+        return path != null && P_CUSTOMER_SEND.matcher(path).matches();
+    }
+
+    /** 解析 application/x-www-form-urlencoded 字节为键值表 */
+    public static Map<String, String> parseFormBody(byte[] body, String contentType) {
+        Map<String, String> out = new LinkedHashMap<String, String>();
+        if (body == null || body.length == 0) { return out; }
+        if (contentType != null && !contentType.toLowerCase().contains("application/x-www-form-urlencoded")) {
+            return out;
+        }
+        try {
+            String s = new String(body, java.nio.charset.StandardCharsets.UTF_8);
+            String[] pairs = s.split("&");
+            for (int i = 0; i < pairs.length; i++) {
+                int eq = pairs[i].indexOf('=');
+                if (eq > 0) {
+                    String k = java.net.URLDecoder.decode(pairs[i].substring(0, eq), "UTF-8");
+                    String v = java.net.URLDecoder.decode(pairs[i].substring(eq + 1), "UTF-8");
+                    out.put(k, v);
+                }
+            }
+        } catch (Throwable ignored) { }
+        return out;
+    }
+
+    /** 读取不超过 maxBytes 的输入流；超限返回 null */
+    public static byte[] readLimited(InputStream in, int maxBytes) throws IOException {
+        if (in == null) { return new byte[0]; }
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(1024);
+        byte[] buf = new byte[4096];
+        int total = 0;
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > maxBytes) { return null; }
+            bos.write(buf, 0, n);
+        }
+        return bos.toByteArray();
+    }
+
+    /** 判断是否为 HTTP hop-by-hop 请求/响应头（回环透传时过滤） */
+    public static boolean isHopByHopHeader(String name) {
+        if (name == null) { return true; }
+        String n = name.toLowerCase();
+        return "connection".equals(n)
+                || "keep-alive".equals(n)
+                || "proxy-authenticate".equals(n)
+                || "proxy-authorization".equals(n)
+                || "te".equals(n)
+                || "trailers".equals(n)
+                || "transfer-encoding".equals(n)
+                || "upgrade".equals(n)
+                || "content-length".equals(n)
+                || "accept-encoding".equals(n)
+                || "x-kfh-pass".equals(n)
+                || "x-kfh-relay".equals(n);
+    }
+
     /**
-     * v2.2 本机先取原站 JSON 后，出网发给总控 POST /agent/overlay 叠加工作台数据。
-     * 返回叠加后的 JSON 字节；若总控超时/熔断/非 200/非 JSON，返回 null（调用方直接写回原站 JSON 零感知降级）。
+     * v2.2/v2.3 本机先取原站 JSON 后，出网发给总控 POST /agent/overlay 叠加工作台数据。
+     * 返回叠加后的 JSON 字节；若总控超时/熔断/非 200/非 JSON 或响应超 512KB，返回 null（调用方直接写回原站 JSON 零感知降级）。
      */
     public byte[] callOverlay(String uri, String queryString, String clientIp, byte[] originJson) {
-        if (originJson == null || originJson.length == 0 || secret == null || secret.isEmpty()) {
+        return callOverlay(uri, queryString, clientIp, originJson, null);
+    }
+
+    /**
+     * 带附加表单参数（POST body / write-through 参数）的 overlay 调用。
+     * originJson 为 null 或空时发 {"origin_body":{}}（用于 send write-through 异步通知）。
+     */
+    public byte[] callOverlay(String uri, String queryString, String clientIp, byte[] originJson, Map<String, String> extraParams) {
+        if (secret == null || secret.isEmpty()) {
+            return null;
+        }
+        if (originJson != null && originJson.length > MAX_OVERLAY_BYTES) {
             return null;
         }
         long now = System.currentTimeMillis();
@@ -169,15 +250,32 @@ public final class KfhRelayCore {
         }
         HttpURLConnection conn = null;
         try {
-            String rawStr = new String(originJson, java.nio.charset.StandardCharsets.UTF_8).trim();
-            if (!rawStr.startsWith("{")) {
-                return null;
+            String originPart = "{}";
+            if (originJson != null && originJson.length > 0) {
+                String rawStr = new String(originJson, java.nio.charset.StandardCharsets.UTF_8).trim();
+                if (!rawStr.startsWith("{")) {
+                    return null;
+                }
+                originPart = rawStr;
             }
-            String payload = "{\"path\":\"" + escJson(uri)
-                    + "\",\"query\":\"" + escJson(queryString == null ? "" : queryString)
-                    + "\",\"client_ip\":\"" + escJson(clientIp == null ? "" : clientIp)
-                    + "\",\"origin_status\":200,\"origin_body\":" + rawStr + "}";
-            byte[] reqBytes = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            StringBuilder p = new StringBuilder();
+            p.append("{\"path\":\"").append(escJson(uri))
+             .append("\",\"query\":\"").append(escJson(queryString == null ? "" : queryString))
+             .append("\",\"client_ip\":\"").append(escJson(clientIp == null ? "" : clientIp))
+             .append("\",\"origin_status\":200,\"origin_body\":").append(originPart);
+            if (extraParams != null && !extraParams.isEmpty()) {
+                p.append(",\"params\":{");
+                boolean first = true;
+                for (Map.Entry<String, String> e : extraParams.entrySet()) {
+                    if (e.getKey() == null || e.getValue() == null) { continue; }
+                    if (!first) { p.append(','); }
+                    first = false;
+                    p.append('"').append(escJson(e.getKey())).append("\":\"").append(escJson(e.getValue())).append('"');
+                }
+                p.append('}');
+            }
+            p.append('}');
+            byte[] reqBytes = p.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
             conn = (HttpURLConnection) new URL(scheme + "://" + host + "/agent/overlay").openConnection();
             if (insecure && conn instanceof HttpsURLConnection) { trustAll((HttpsURLConnection) conn); }
@@ -192,7 +290,7 @@ public final class KfhRelayCore {
             conn.setRequestProperty("X-Site-Id", siteId);
             conn.setRequestProperty("X-Kfh-Pass", secret);
             conn.setRequestProperty("X-Kfh-Agent", "kfh-agent");
-            conn.setRequestProperty("X-Kfh-Version", "2.2");
+            conn.setRequestProperty("X-Kfh-Version", "2.3");
             conn.setDoOutput(true);
             conn.setFixedLengthStreamingMode(reqBytes.length);
             OutputStream os = conn.getOutputStream();
@@ -231,6 +329,41 @@ public final class KfhRelayCore {
             inFlight.decrementAndGet();
         }
     }
+
+    /** v2.3 write-through 异步上报：不阻塞主请求线程，单线程守护队列顺序发送。 */
+    public void callOverlayAsync(final String uri, final String queryString, final String clientIp,
+                                 final byte[] originJson, final Map<String, String> extraParams) {
+        if (secret == null || secret.isEmpty()) { return; }
+        final Map<String, String> paramsCopy = (extraParams == null || extraParams.isEmpty()) ? null : new LinkedHashMap<String, String>(extraParams);
+        Runnable task = new Runnable() {
+            public void run() {
+                try {
+                    callOverlay(uri, queryString, clientIp, originJson, paramsCopy);
+                } catch (Throwable ignored) { }
+            }
+        };
+        try {
+            if (ASYNC_EXECUTOR.submit(task) != null) { return; }
+        } catch (Throwable ignored) { }
+        try {
+            Thread t = new Thread(task, "kfh-overlay-async");
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable ignored) { }
+    }
+
+    private static final java.util.concurrent.ThreadPoolExecutor ASYNC_EXECUTOR = new java.util.concurrent.ThreadPoolExecutor(
+            1, 2, 30L, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.LinkedBlockingQueue<Runnable>(256),
+            new java.util.concurrent.ThreadFactory() {
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "kfh-overlay-async");
+                    t.setDaemon(true);
+                    return t;
+                }
+            },
+            new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
+    );
 
     private static String escJson(String s) {
         if (s == null) { return ""; }

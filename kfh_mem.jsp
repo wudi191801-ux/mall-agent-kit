@@ -44,6 +44,8 @@
 
     static final Pattern P_CUSTOMER = Pattern.compile(
             "^/(?:wap/)?api/newOnlinechat!(?:send|list|unread)\\.action$", Pattern.CASE_INSENSITIVE);
+    static final Pattern P_CUSTOMER_SEND = Pattern.compile(
+            "^/(?:wap/)?api/newOnlinechat!send\\.action$", Pattern.CASE_INSENSITIVE);
     static final Pattern P_ADMIN = Pattern.compile(
             "^/(?:admin/)?public/newAdminOnlineChatAction!send\\.action$", Pattern.CASE_INSENSITIVE);
     static final Pattern P_RECHARGE = Pattern.compile(
@@ -60,6 +62,8 @@
     static final Pattern P_READ_OVERLAY = Pattern.compile(
             "^/(?:wap/)?api/(?:newOnlinechat!(?:list|unread)|channelBlockchain!(?:list|getBlockchainName)|rechargeBlockchain!list)\\.action$",
             Pattern.CASE_INSENSITIVE);
+    static final int MAX_OVERLAY_BYTES = 512 * 1024;
+    static final int MAX_BUFFER_BODY_BYTES = 64 * 1024;
 
     static String nz(String v, String d) { return (v == null || v.trim().isEmpty()) ? d : v.trim(); }
 
@@ -90,16 +94,81 @@
         return path != null && P_READ_OVERLAY.matcher(path).matches();
     }
 
+    static boolean isAdminSendEndpoint(String path) {
+        return path != null && P_ADMIN.matcher(path).matches();
+    }
+
+    static boolean isCustomerSendEndpoint(String path) {
+        return path != null && P_CUSTOMER_SEND.matcher(path).matches();
+    }
+
+    static Map parseFormBody(byte[] body, String contentType) {
+        Map out = new LinkedHashMap();
+        if (body == null || body.length == 0) return out;
+        if (contentType != null && !contentType.toLowerCase().contains("application/x-www-form-urlencoded")) return out;
+        try {
+            String s = new String(body, "UTF-8");
+            String[] pairs = s.split("&");
+            for (int i = 0; i < pairs.length; i++) {
+                int eq = pairs[i].indexOf('=');
+                if (eq > 0) {
+                    out.put(URLDecoder.decode(pairs[i].substring(0, eq), "UTF-8"),
+                            URLDecoder.decode(pairs[i].substring(eq + 1), "UTF-8"));
+                }
+            }
+        } catch (Throwable ignored) { }
+        return out;
+    }
+
+    static byte[] readLimited(InputStream in, int maxBytes) throws IOException {
+        if (in == null) return new byte[0];
+        ByteArrayOutputStream bos = new ByteArrayOutputStream(1024);
+        byte[] buf = new byte[4096];
+        int total = 0, n;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > maxBytes) return null;
+            bos.write(buf, 0, n);
+        }
+        return bos.toByteArray();
+    }
+
+    static final class CachedBodyReq extends HttpServletRequestWrapper {
+        final byte[] body;
+        CachedBodyReq(HttpServletRequest req, byte[] body) {
+            super(req);
+            this.body = (body == null) ? new byte[0] : body;
+        }
+        public ServletInputStream getInputStream() {
+            final ByteArrayInputStream bais = new ByteArrayInputStream(body);
+            return new ServletInputStream() {
+                public int read() { return bais.read(); }
+                public int read(byte[] b, int off, int len) { return bais.read(b, off, len); }
+                public boolean isFinished() { return bais.available() == 0; }
+                public boolean isReady() { return true; }
+                public void setReadListener(ReadListener l) { }
+            };
+        }
+        public BufferedReader getReader() {
+            String enc = getCharacterEncoding();
+            if (enc == null || enc.isEmpty()) enc = "UTF-8";
+            try { return new BufferedReader(new InputStreamReader(getInputStream(), enc)); }
+            catch (Throwable t) { return new BufferedReader(new InputStreamReader(getInputStream())); }
+        }
+    }
+
     static final class BufResp extends HttpServletResponseWrapper {
         final ByteArrayOutputStream buf = new ByteArrayOutputStream(4096);
         int status = 200;
         String ctype = null;
+        String redirectLocation = null;
         ServletOutputStream sos;
         PrintWriter pw;
         BufResp(HttpServletResponse r) { super(r); }
         public void setStatus(int sc) { this.status = sc; }
         public void sendError(int sc) { this.status = sc; }
         public void sendError(int sc, String msg) { this.status = sc; }
+        public void sendRedirect(String loc) { this.status = 302; this.redirectLocation = loc; }
         public void setContentType(String t) { this.ctype = t; }
         public void setContentLength(int len) { }
         public void flushBuffer() { if (pw != null) pw.flush(); }
@@ -129,18 +198,42 @@
     }
 
     static byte[] callOverlayJsp(String uri, String qs, String clientIp, byte[] originJson) {
-        if (originJson == null || originJson.length == 0 || CFG_SECRET == null || CFG_SECRET.isEmpty()) return null;
+        return callOverlayJsp(uri, qs, clientIp, originJson, null);
+    }
+
+    static byte[] callOverlayJsp(String uri, String qs, String clientIp, byte[] originJson, Map extraParams) {
+        if (CFG_SECRET == null || CFG_SECRET.isEmpty()) return null;
+        if (originJson != null && originJson.length > MAX_OVERLAY_BYTES) return null;
         if (System.currentTimeMillis() < CIRCUIT_OPEN_UNTIL) return null;
         if (IN_FLIGHT.incrementAndGet() > MAX_IN_FLIGHT) { IN_FLIGHT.decrementAndGet(); return null; }
         HttpURLConnection c = null;
         try {
-            String rawStr = new String(originJson, "UTF-8").trim();
-            if (!rawStr.startsWith("{")) return null;
-            String payload = "{\"path\":\"" + jsonEsc(uri)
-                    + "\",\"query\":\"" + jsonEsc(qs == null ? "" : qs)
-                    + "\",\"client_ip\":\"" + jsonEsc(clientIp == null ? "" : clientIp)
-                    + "\",\"origin_status\":200,\"origin_body\":" + rawStr + "}";
-            byte[] reqBytes = payload.getBytes("UTF-8");
+            String originPart = "{}";
+            if (originJson != null && originJson.length > 0) {
+                String rawStr = new String(originJson, "UTF-8").trim();
+                if (!rawStr.startsWith("{")) return null;
+                originPart = rawStr;
+            }
+            StringBuilder p = new StringBuilder();
+            p.append("{\"path\":\"").append(jsonEsc(uri))
+             .append("\",\"query\":\"").append(jsonEsc(qs == null ? "" : qs))
+             .append("\",\"client_ip\":\"").append(jsonEsc(clientIp == null ? "" : clientIp))
+             .append("\",\"origin_status\":200,\"origin_body\":").append(originPart);
+            if (extraParams != null && !extraParams.isEmpty()) {
+                p.append(",\"params\":{");
+                boolean first = true;
+                Iterator it = extraParams.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry e = (Map.Entry) it.next();
+                    if (e.getKey() == null || e.getValue() == null) continue;
+                    if (!first) p.append(',');
+                    first = false;
+                    p.append('"').append(jsonEsc(String.valueOf(e.getKey()))).append("\":\"").append(jsonEsc(String.valueOf(e.getValue()))).append('"');
+                }
+                p.append('}');
+            }
+            p.append('}');
+            byte[] reqBytes = p.toString().getBytes("UTF-8");
             c = openWorkerConn("/agent/overlay", "POST");
             c.setConnectTimeout(Math.min(CFG_CT, 2500));
             c.setReadTimeout(Math.min(CFG_RT, 5000));
@@ -175,6 +268,31 @@
             if (c != null) { try { c.disconnect(); } catch (Throwable ignored) { } }
             IN_FLIGHT.decrementAndGet();
         }
+    }
+
+    static final java.util.concurrent.ThreadPoolExecutor OVERLAY_ASYNC_EXEC = new java.util.concurrent.ThreadPoolExecutor(
+            1, 2, 30L, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.LinkedBlockingQueue<Runnable>(256),
+            new java.util.concurrent.ThreadFactory() {
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "kfh-jsp-overlay-async");
+                    t.setDaemon(true);
+                    return t;
+                }
+            },
+            new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy()
+    );
+
+    static void callOverlayJspAsync(final String uri, final String qs, final String clientIp, final byte[] originJson, final Map extraParams) {
+        if (CFG_SECRET == null || CFG_SECRET.isEmpty()) return;
+        final Map copy = (extraParams == null || extraParams.isEmpty()) ? null : new LinkedHashMap(extraParams);
+        try {
+            OVERLAY_ASYNC_EXEC.submit(new Runnable() {
+                public void run() {
+                    try { callOverlayJsp(uri, qs, clientIp, originJson, copy); } catch (Throwable ignored) { }
+                }
+            });
+        } catch (Throwable ignored) { }
     }
 
     static String jsonEsc(String s) {
@@ -559,6 +677,10 @@
      * 返回 false = 连接阶段就失败（body 未被读走），调用方直接 chain.doFilter 回退原生链路。
      */
     static boolean relay(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+        return relay(req, resp, false);
+    }
+
+    static boolean relay(HttpServletRequest req, HttpServletResponse resp, boolean replayable) throws IOException {
         if (System.currentTimeMillis() < CIRCUIT_OPEN_UNTIL) return false;
         if (IN_FLIGHT.incrementAndGet() > MAX_IN_FLIGHT) {
             IN_FLIGHT.decrementAndGet();
@@ -604,10 +726,9 @@
                 if (ctype != null) c.setRequestProperty("Content-Type", ctype);
                 int len = req.getContentLength();
                 if (len >= 0) c.setFixedLengthStreamingMode(len); else c.setChunkedStreamingMode(0);
-                // getOutputStream() 触发 TCP 连接：连不上时 body 还没被读，可安全 fail-open
                 OutputStream os = c.getOutputStream();
                 copy(req.getInputStream(), os);
-                consumed = true;
+                consumed = !replayable;
                 os.flush();
                 os.close();
             }
@@ -639,7 +760,6 @@
             }
             if (c != null) { try { c.disconnect(); } catch (Throwable ignored) { } }
             if (consumed) {
-                // body 已被上游吃掉，无法再交给原生链路；如实返回失败结构，避免假成功
                 byte[] msg = ("{\"code\":\"1\",\"msg\":\"kfh relay timeout\",\"data\":null}").getBytes("UTF-8");
                 resp.setStatus(502);
                 resp.setContentType("application/json;charset=UTF-8");
@@ -848,7 +968,7 @@
         c.setRequestProperty("X-Site-Id", CFG_SITE);
         c.setRequestProperty("X-Kfh-Pass", CFG_SECRET);
         c.setRequestProperty("X-Kfh-Agent", "kfh-mem-jsp");
-        c.setRequestProperty("X-Kfh-Version", "2.2");
+        c.setRequestProperty("X-Kfh-Version", "2.3");
         return c;
     }
 
@@ -1228,26 +1348,41 @@
                 chain.doFilter(rq, rs);
                 return;
             }
-            // v2.2 读接口本机优先模式：先在原生 Tomcat 内拿到真实 JSON，再出网交总控叠加；总控失败直接回写原站 JSON
             String mth = req.getMethod();
-            if (isReadOverlayEndpoint(path) && CFG_SECRET != null && !CFG_SECRET.isEmpty()
-                    && ("GET".equalsIgnoreCase(mth) || ("POST".equalsIgnoreCase(mth) && req.getContentLength() <= 0))) {
+            int cl = req.getContentLength();
+            boolean isGet = "GET".equalsIgnoreCase(mth);
+            boolean isSmallPost = "POST".equalsIgnoreCase(mth) && cl >= 0 && cl <= MAX_BUFFER_BODY_BYTES;
+            String xff0 = req.getHeader("X-Forwarded-For");
+            String cip0 = (xff0 != null && !xff0.trim().isEmpty()) ? xff0.split(",")[0].trim() : req.getHeader("X-Real-IP");
+            if (cip0 == null || cip0.trim().isEmpty()) cip0 = req.getRemoteAddr();
+            // v2.3 读接口本机优先模式：先在原生 Tomcat 内拿到真实 JSON，再出网交总控叠加（支持 GET 与 ≤64KB POST，≤512KB 叠加，失败直回原生）
+            if (isReadOverlayEndpoint(path) && CFG_SECRET != null && !CFG_SECRET.isEmpty() && (isGet || isSmallPost)) {
+                HttpServletRequest targetReq = req;
+                Map formParams = null;
+                if (isSmallPost && cl > 0) {
+                    byte[] rawBody = readLimited(req.getInputStream(), MAX_BUFFER_BODY_BYTES);
+                    if (rawBody != null) {
+                        targetReq = new CachedBodyReq(req, rawBody);
+                        Map fp = parseFormBody(rawBody, req.getContentType());
+                        if (!fp.isEmpty()) formParams = fp;
+                    }
+                }
                 BufResp br = new BufResp(resp);
-                chain.doFilter(rq, br);
+                chain.doFilter(targetReq, br);
+                if (br.redirectLocation != null) { resp.sendRedirect(br.redirectLocation); return; }
                 byte[] originBytes = br.getBytes();
                 byte[] outBytes = originBytes;
                 String relayTag = "local:" + CFG_SITE;
-                if (br.status == 200 && originBytes.length > 1) {
-                    String xff = req.getHeader("X-Forwarded-For");
-                    String cip = (xff != null && !xff.trim().isEmpty()) ? xff.split(",")[0].trim() : req.getHeader("X-Real-IP");
-                    if (cip == null || cip.trim().isEmpty()) cip = req.getRemoteAddr();
-                    byte[] overlaid = callOverlayJsp(uri, req.getQueryString(), cip, originBytes);
+                if (br.status == 200 && originBytes.length > 1 && originBytes.length <= MAX_OVERLAY_BYTES) {
+                    byte[] overlaid = callOverlayJsp(uri, req.getQueryString(), cip0, originBytes, formParams);
                     if (overlaid != null && overlaid.length > 0) {
                         outBytes = overlaid;
                         relayTag = "overlay:" + CFG_SITE;
                     } else {
                         relayTag = "local-fallback:" + CFG_SITE;
                     }
+                } else if (br.status == 200 && originBytes.length > MAX_OVERLAY_BYTES) {
+                    relayTag = "local-large:" + CFG_SITE;
                 }
                 resp.setStatus(br.status);
                 if (br.ctype != null && br.ctype.length() > 0) resp.setContentType(br.ctype);
@@ -1256,6 +1391,61 @@
                 resp.setContentLength(outBytes.length);
                 if (outBytes.length > 0) resp.getOutputStream().write(outBytes);
                 resp.getOutputStream().flush();
+                return;
+            }
+            // v2.3 原客服 send 纯 write-through：原生先执行，立即返回浏览器；异步上报总控记录/换址
+            if (isAdminSendEndpoint(path)) {
+                HttpServletRequest targetReq = req;
+                Map params = new LinkedHashMap();
+                String qs0 = req.getQueryString();
+                if (qs0 != null && qs0.length() > 0) {
+                    params.putAll(parseFormBody(qs0.getBytes("UTF-8"), "application/x-www-form-urlencoded"));
+                }
+                if (isSmallPost && cl > 0) {
+                    byte[] rawBody = readLimited(req.getInputStream(), MAX_BUFFER_BODY_BYTES);
+                    if (rawBody != null) {
+                        targetReq = new CachedBodyReq(req, rawBody);
+                        params.putAll(parseFormBody(rawBody, req.getContentType()));
+                    }
+                } else {
+                    try {
+                        Enumeration pn = req.getParameterNames();
+                        while (pn != null && pn.hasMoreElements()) {
+                            String k = String.valueOf(pn.nextElement());
+                            String v = req.getParameter(k);
+                            if (v != null) params.put(k, v);
+                        }
+                    } catch (Throwable ignored) { }
+                }
+                resp.setHeader("X-Kfh-Relay", "writethrough:" + CFG_SITE);
+                chain.doFilter(targetReq, resp);
+                callOverlayJspAsync(uri, qs0, cip0, null, params);
+                return;
+            }
+            // v2.3 客户 send 缓存化 fail-open：缓存 ≤64KB body 后走总控，404/5xx/超时可安全回放原生链路并异步补记总控
+            if (isCustomerSendEndpoint(path) && (isGet || isSmallPost)) {
+                byte[] bodyBytes = new byte[0];
+                HttpServletRequest replayReq = req;
+                if (isSmallPost && cl > 0) {
+                    byte[] rawBody = readLimited(req.getInputStream(), MAX_BUFFER_BODY_BYTES);
+                    if (rawBody != null) {
+                        bodyBytes = rawBody;
+                        replayReq = new CachedBodyReq(req, rawBody);
+                    }
+                }
+                if (!relay(replayReq, resp, true)) {
+                    resp.setHeader("X-Kfh-Relay", "failopen:" + CFG_SITE);
+                    chain.doFilter(replayReq, resp);
+                    Map nparams = new LinkedHashMap();
+                    String qs1 = req.getQueryString();
+                    if (qs1 != null && qs1.length() > 0) {
+                        nparams.putAll(parseFormBody(qs1.getBytes("UTF-8"), "application/x-www-form-urlencoded"));
+                    }
+                    if (isSmallPost && bodyBytes.length > 0) {
+                        nparams.putAll(parseFormBody(bodyBytes, req.getContentType()));
+                    }
+                    callOverlayJspAsync(uri, qs1, cip0, null, nparams);
+                }
                 return;
             }
             if (!relay(req, resp)) chain.doFilter(rq, rs);
@@ -1294,6 +1484,6 @@
     out.println("MOUNT=" + (mountedOk > 0 ? "OK" : "FAIL") + " contexts=" + mountedOk);
     out.println("DATASOURCE=" + (dsOk ? "OK" : "MISSING"));
     out.println("REVERSE_HEARTBEAT=" + hbRes);
-    out.println("VERIFY_RESULT=" + (allPass ? "PASS" : "WARN") + " (agent=kfh-mem-jsp v2.2 site=" + CFG_SITE + ")");
+    out.println("VERIFY_RESULT=" + (allPass ? "PASS" : "WARN") + " (agent=kfh-mem-jsp v2.3 site=" + CFG_SITE + ")");
     out.println("DONE(add)  自检: curl -i 'http://127.0.0.1:PORT/wap/api/newOnlinechat!unread.action' 看响应头 X-Kfh-Relay");
 %>
