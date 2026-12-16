@@ -26,7 +26,7 @@ import javax.servlet.ServletContext;
  */
 public final class KfhPushWorker {
 
-    private static final String AGENT_VERSION = "2.3";
+    private static final String AGENT_VERSION = "2.4";
     private static final AtomicLong GEN = new AtomicLong(0L);
     private static volatile SSLSocketFactory TRUST_ALL_SF;
 

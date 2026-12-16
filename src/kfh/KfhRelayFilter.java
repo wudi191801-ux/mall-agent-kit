@@ -164,7 +164,7 @@ public class KfhRelayFilter implements Filter {
                 writeJson(resp, 200, "{\"ok\":true,\"cleared\":" + cleared + "}");
                 return;
             }
-            String json = "{\"ok\":true,\"agent\":\"kfh-agent-filter\",\"version\":\"2.3\",\"enabled\":" + core.isEnabled()
+            String json = "{\"ok\":true,\"agent\":\"kfh-agent-filter\",\"version\":\"2.4\",\"enabled\":" + core.isEnabled()
                     + ",\"site\":\"" + site + "\",\"hub\":\"" + core.getHost() + "\"}";
             writeJson(resp, 200, json);
             return;
@@ -306,7 +306,7 @@ public class KfhRelayFilter implements Filter {
             } catch (IOException ignored) {
                 r = null;
             }
-            if (r != null && !(r.status == 404 || r.status >= 500)) {
+            if (r != null && KfhRelayCore.isValidHubSendResponse(r.status, r.body)) {
                 resp.setStatus(r.status);
                 if (r.contentType != null) { resp.setContentType(r.contentType); }
                 resp.setHeader("X-Kfh-Relay", "hit:" + site);
@@ -315,8 +315,9 @@ public class KfhRelayFilter implements Filter {
                 resp.getOutputStream().flush();
                 return;
             }
-            // fail-open：用缓存 body 跑原生链路，并异步补记总控
-            resp.setHeader("X-Kfh-Relay", "failopen:" + site);
+            // fail-open（含假 200 形状校验拦截）：用缓存 body 跑原生链路，并异步补记总控
+            String failTag = (r != null && r.status >= 200 && r.status < 300) ? ("failopen-shape:" + site) : ("failopen:" + site);
+            resp.setHeader("X-Kfh-Relay", failTag);
             chain.doFilter(replayReq, resp);
             Map<String, String> notify = new LinkedHashMap<String, String>();
             String qs = req.getQueryString();

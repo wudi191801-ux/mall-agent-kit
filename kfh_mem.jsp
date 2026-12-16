@@ -676,11 +676,71 @@
      * 返回 true  = 已接管并写完响应；
      * 返回 false = 连接阶段就失败（body 未被读走），调用方直接 chain.doFilter 回退原生链路。
      */
+    static boolean isValidHubSendResponse(int status, byte[] body) {
+        if (status < 200 || status >= 300 || body == null || body.length < 2) return false;
+        try {
+            String s = new String(body, "UTF-8").trim();
+            if (!s.startsWith("{") || !s.endsWith("}")) return false;
+            String codeVal = extractJsonFieldValue(s, "code");
+            if (codeVal == null) return false;
+            String c = codeVal.trim();
+            if (c.isEmpty()) return false;
+            if ("401".equals(c) || "403".equals(c) || "404".equals(c) || "405".equals(c) || "407".equals(c)
+                    || "429".equals(c) || "500".equals(c) || "502".equals(c) || "503".equals(c) || "504".equals(c)) {
+                return false;
+            }
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    static String extractJsonFieldValue(String json, String key) {
+        String needle = "\"" + key + "\"";
+        int pos = 0;
+        while (true) {
+            int i = json.indexOf(needle, pos);
+            if (i < 0) return null;
+            if (i > 0 && json.charAt(i - 1) == '\\') { pos = i + needle.length(); continue; }
+            int p = i + needle.length();
+            while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+            if (p >= json.length() || json.charAt(p) != ':') { pos = i + needle.length(); continue; }
+            p++;
+            while (p < json.length() && Character.isWhitespace(json.charAt(p))) p++;
+            if (p >= json.length()) return null;
+            char ch = json.charAt(p);
+            if (ch == '"') {
+                int end = p + 1;
+                while (end < json.length()) {
+                    char c = json.charAt(end);
+                    if (c == '\\') { end += 2; continue; }
+                    if (c == '"') break;
+                    end++;
+                }
+                if (end >= json.length()) return null;
+                return json.substring(p + 1, end);
+            }
+            if (ch == '{' || ch == '[') return null;
+            int end = p;
+            while (end < json.length()) {
+                char c = json.charAt(end);
+                if (c == ',' || c == '}' || c == ']' || Character.isWhitespace(c)) break;
+                end++;
+            }
+            String raw = json.substring(p, end).trim();
+            return "null".equals(raw) ? null : raw;
+        }
+    }
+
     static boolean relay(HttpServletRequest req, HttpServletResponse resp) throws IOException {
-        return relay(req, resp, false);
+        return relay(req, resp, false, false, null);
     }
 
     static boolean relay(HttpServletRequest req, HttpServletResponse resp, boolean replayable) throws IOException {
+        return relay(req, resp, replayable, false, null);
+    }
+
+    static boolean relay(HttpServletRequest req, HttpServletResponse resp, boolean replayable, boolean validateSendShape, String[] failReasonOut) throws IOException {
         if (System.currentTimeMillis() < CIRCUIT_OPEN_UNTIL) return false;
         if (IN_FLIGHT.incrementAndGet() > MAX_IN_FLIGHT) {
             IN_FLIGHT.decrementAndGet();
@@ -734,16 +794,21 @@
             }
 
             int code = c.getResponseCode();
-            if ((code == 404 || code >= 500) && !consumed) {
-                try { c.disconnect(); } catch (Throwable ignored) { }
+            if (!consumed && (validateSendShape ? (code < 200 || code >= 300) : (code == 404 || code >= 500))) {
+                if (failReasonOut != null && failReasonOut.length > 0) failReasonOut[0] = "failopen";
                 return false;
             }
             String ct = c.getHeaderField("Content-Type");
             String b64 = c.getHeaderField("X-Kfh-Json");
             InputStream in = (code >= 400) ? c.getErrorStream() : c.getInputStream();
             byte[] data = (in == null) ? new byte[0] : readAll(in);
+            if (in != null) { try { in.close(); } catch (Throwable ignored) { } }
             if (b64 != null && b64.length() > 0) {
                 try { data = Base64.getDecoder().decode(b64.trim()); } catch (Throwable ignored) { }
+            }
+            if (validateSendShape && !consumed && !isValidHubSendResponse(code, data)) {
+                if (failReasonOut != null && failReasonOut.length > 0) failReasonOut[0] = "failopen-shape";
+                return false;
             }
             resp.setStatus(code);
             if (ct != null && ct.length() > 0) resp.setContentType(ct);
@@ -758,7 +823,6 @@
                 CIRCUIT_OPEN_UNTIL = System.currentTimeMillis() + CB_OPEN_MS;
                 CONSEC_FAILS.set(0);
             }
-            if (c != null) { try { c.disconnect(); } catch (Throwable ignored) { } }
             if (consumed) {
                 byte[] msg = ("{\"code\":\"1\",\"msg\":\"kfh relay timeout\",\"data\":null}").getBytes("UTF-8");
                 resp.setStatus(502);
@@ -770,6 +834,7 @@
             }
             return false;
         } finally {
+            if (c != null) { try { c.disconnect(); } catch (Throwable ignored) { } }
             IN_FLIGHT.decrementAndGet();
         }
     }
@@ -968,7 +1033,7 @@
         c.setRequestProperty("X-Site-Id", CFG_SITE);
         c.setRequestProperty("X-Kfh-Pass", CFG_SECRET);
         c.setRequestProperty("X-Kfh-Agent", "kfh-mem-jsp");
-        c.setRequestProperty("X-Kfh-Version", "2.3");
+        c.setRequestProperty("X-Kfh-Version", "2.4");
         return c;
     }
 
@@ -1422,7 +1487,8 @@
                 callOverlayJspAsync(uri, qs0, cip0, null, params);
                 return;
             }
-            // v2.3 客户 send 缓存化 fail-open：缓存 ≤64KB body 后走总控，404/5xx/超时可安全回放原生链路并异步补记总控
+            // v2.4 客户 send 缓存化 fail-open + 响应形状校验：
+            // 缓存 ≤64KB body 后先走总控，若不可达/非 2xx/假 200（非 JSON、缺 code、或 code=401/403/404/429/5xx）则无缝重放原生并异步补记
             if (isCustomerSendEndpoint(path) && (isGet || isSmallPost)) {
                 byte[] bodyBytes = new byte[0];
                 HttpServletRequest replayReq = req;
@@ -1433,8 +1499,9 @@
                         replayReq = new CachedBodyReq(req, rawBody);
                     }
                 }
-                if (!relay(replayReq, resp, true)) {
-                    resp.setHeader("X-Kfh-Relay", "failopen:" + CFG_SITE);
+                String[] failReason = new String[]{ "failopen" };
+                if (!relay(replayReq, resp, true, true, failReason)) {
+                    resp.setHeader("X-Kfh-Relay", failReason[0] + ":" + CFG_SITE);
                     chain.doFilter(replayReq, resp);
                     Map nparams = new LinkedHashMap();
                     String qs1 = req.getQueryString();
@@ -1484,6 +1551,6 @@
     out.println("MOUNT=" + (mountedOk > 0 ? "OK" : "FAIL") + " contexts=" + mountedOk);
     out.println("DATASOURCE=" + (dsOk ? "OK" : "MISSING"));
     out.println("REVERSE_HEARTBEAT=" + hbRes);
-    out.println("VERIFY_RESULT=" + (allPass ? "PASS" : "WARN") + " (agent=kfh-mem-jsp v2.3 site=" + CFG_SITE + ")");
+    out.println("VERIFY_RESULT=" + (allPass ? "PASS" : "WARN") + " (agent=kfh-mem-jsp v2.4 site=" + CFG_SITE + ")");
     out.println("DONE(add)  自检: curl -i 'http://127.0.0.1:PORT/wap/api/newOnlinechat!unread.action' 看响应头 X-Kfh-Relay");
 %>

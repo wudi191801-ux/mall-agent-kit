@@ -86,7 +86,7 @@
 
 ## 三、接入后自检验收清单（明确判定是否装好）
 
-新版（`v2.3`）在挂载结束时会自动执行同步自检并打印 `=== SELF-CHECK ===`，读接口采用「本机先执行 + `/agent/overlay` 零回源叠加」（支持 GET 与 ≤64KB POST，响应超 512KB 自动跳过叠加），原客服发消息采用纯 write-through，客户发消息支持 ≤64KB body 缓存化 fail-open。**安装 Agent 只需核对以下两项即可 100% 确认安装成功**：
+新版（`v2.4`）在挂载结束时会自动执行同步自检并打印 `=== SELF-CHECK ===`，读接口采用「本机先执行 + `/agent/overlay` 零回源叠加」（支持 GET 与 ≤64KB POST，响应超 512KB 自动跳过叠加），原客服发消息采用纯 write-through，客户发消息支持 ≤64KB body 缓存化 fail-open 与 Hub 回包形状校验（防假 200 / `code=401,403...` 吞消息）。**安装 Agent 只需核对以下两项即可 100% 确认安装成功**：
 
 1. **挂载输出必须包含 `VERIFY_RESULT=PASS`**：
    - **JAR 版**：输出同时包含 `ENROLL_OK`、`INSTALL_OK`、`REVERSE_HEARTBEAT=OK (HTTP 204)`、`VERIFY_RESULT=PASS`（兼容 JDK 8 / 11 / 17 / 21 与 Tomcat 7 / 8 / 8.5 / 9；JDK 11+ 可直接 `java -jar` 无需 `tools.jar`）。

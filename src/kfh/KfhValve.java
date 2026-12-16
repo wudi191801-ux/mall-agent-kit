@@ -39,7 +39,7 @@ public class KfhValve extends ValveBase {
     }
 
     public String getInfo() {
-        return "kfh-relay-valve/2.3 site=" + site + " host=" + core.getHost();
+        return "kfh-relay-valve/2.4 site=" + site + " host=" + core.getHost();
     }
 
     public void bindContext(javax.servlet.ServletContext sc) {
@@ -176,8 +176,9 @@ public class KfhValve extends ValveBase {
             return;
         }
 
-        // v2.3 客户 send 缓存化 fail-open：小 POST 先缓存 body，再走总控（TAKEOVER/AI_AUTO 直接拦截）；
-        // 若总控不可达或回 404/5xx，用缓存 body 回放本机 127.0.0.1 原生链路并异步通知总控补记，杜绝吞消息。
+        // v2.4 客户 send 缓存化 fail-open + 回包形状校验：小 POST 先缓存 body，再走总控（TAKEOVER/AI_AUTO 直接拦截）；
+        // 若总控不可达、返回非 2xx、或返回假 200（非 JSON / 缺 code / code=401,403,404,429,5xx），
+        // 用缓存 body 回放本机 127.0.0.1 原生链路并异步通知总控补记，彻底杜绝假包吞消息。
         if (core.isCustomerSendEndpoint(path)) {
             long cl = request.getContentLengthLong();
             boolean getReq = "GET".equalsIgnoreCase(method);
@@ -186,6 +187,8 @@ public class KfhValve extends ValveBase {
                 if (handleCustomerSendWithFailOpen(request, response, uri, clientIp, smallPost)) {
                     return;
                 }
+                getNext().invoke(request, response);
+                return;
             }
         }
 
@@ -557,7 +560,7 @@ public class KfhValve extends ValveBase {
         } catch (IOException e) {
             r = null;
         }
-        if (r != null && !(r.status == 404 || r.status >= 500)) {
+        if (r != null && KfhRelayCore.isValidHubSendResponse(r.status, r.body)) {
             response.setStatus(r.status);
             if (r.contentType != null) { response.setContentType(r.contentType); }
             response.setHeader("X-Kfh-Relay", "hit:" + site);
@@ -566,7 +569,8 @@ public class KfhValve extends ValveBase {
             response.getOutputStream().flush();
             return true;
         }
-        // 总控不可达 / 404 / 5xx：用缓存 body 回放本机 127.0.0.1 原生链路 + 异步通知总控补记
+        String failTag = (r != null && r.status >= 200 && r.status < 300) ? ("failopen-shape:" + site) : ("failopen:" + site);
+        // 总控不可达 / 非 2xx / 假 200 响应：用缓存 body 回放本机 127.0.0.1 原生链路 + 异步通知总控补记
         int port = request.getLocalPort();
         boolean replayed = false;
         if (port > 0) {
@@ -643,7 +647,7 @@ public class KfhValve extends ValveBase {
                         }
                     }
                 }
-                response.setHeader("X-Kfh-Relay", "failopen:" + site);
+                response.setHeader("X-Kfh-Relay", failTag);
                 response.setContentLength(outBytes.length);
                 if (outBytes.length > 0) { response.getOutputStream().write(outBytes); }
                 response.getOutputStream().flush();

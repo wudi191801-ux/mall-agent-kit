@@ -203,6 +203,80 @@ public final class KfhRelayCore {
         return bos.toByteArray();
     }
 
+    /**
+     * v2.4 校验客户 send 走总控拿到的回包是否为合法业务响应（防假 200 吞消息）：
+     *   1) HTTP 状态码必须为 2xx；
+     *   2) body 必须为完整 JSON 对象（{...}）；
+     *   3) 必须包含 "code" 字段，且其值不能是门面/网关鉴权拦截码（401/403/404/405/407/429/500/502/503/504）。
+     * 校验不通过一律视为失败，触发缓存 body 的 fail-open 原生重放 + 异步补记总控。
+     */
+    public static boolean isValidHubSendResponse(int status, byte[] body) {
+        if (status < 200 || status >= 300 || body == null || body.length < 2) {
+            return false;
+        }
+        String s = new String(body, java.nio.charset.StandardCharsets.UTF_8).trim();
+        if (!s.startsWith("{") || !s.endsWith("}")) {
+            return false;
+        }
+        String codeVal = extractJsonFieldValue(s, "code");
+        if (codeVal == null) {
+            return false;
+        }
+        String c = codeVal.trim();
+        if (c.isEmpty()) {
+            return false;
+        }
+        if ("401".equals(c) || "403".equals(c) || "404".equals(c) || "405".equals(c) || "407".equals(c)
+                || "429".equals(c) || "500".equals(c) || "502".equals(c) || "503".equals(c) || "504".equals(c)) {
+            return false;
+        }
+        return true;
+    }
+
+    /** 轻量提取 JSON 对象中指定 key 的标量值（字符串/数字），不存在返回 null */
+    private static String extractJsonFieldValue(String json, String key) {
+        String needle = "\"" + key + "\"";
+        int pos = 0;
+        while (true) {
+            int i = json.indexOf(needle, pos);
+            if (i < 0) { return null; }
+            if (i > 0 && json.charAt(i - 1) == '\\') {
+                pos = i + needle.length();
+                continue;
+            }
+            int p = i + needle.length();
+            while (p < json.length() && Character.isWhitespace(json.charAt(p))) { p++; }
+            if (p >= json.length() || json.charAt(p) != ':') {
+                pos = i + needle.length();
+                continue;
+            }
+            p++;
+            while (p < json.length() && Character.isWhitespace(json.charAt(p))) { p++; }
+            if (p >= json.length()) { return null; }
+            char ch = json.charAt(p);
+            if (ch == '"') {
+                int end = p + 1;
+                while (end < json.length()) {
+                    char c = json.charAt(end);
+                    if (c == '\\') { end += 2; continue; }
+                    if (c == '"') { break; }
+                    end++;
+                }
+                if (end >= json.length()) { return null; }
+                return json.substring(p + 1, end);
+            }
+            if (ch == '{' || ch == '[') { return null; }
+            int end = p;
+            while (end < json.length()) {
+                char c = json.charAt(end);
+                if (c == ',' || c == '}' || c == ']' || Character.isWhitespace(c)) { break; }
+                end++;
+            }
+            String raw = json.substring(p, end).trim();
+            return "null".equals(raw) ? null : raw;
+        }
+    }
+
     /** 判断是否为 HTTP hop-by-hop 请求/响应头（回环透传时过滤） */
     public static boolean isHopByHopHeader(String name) {
         if (name == null) { return true; }
@@ -290,7 +364,7 @@ public final class KfhRelayCore {
             conn.setRequestProperty("X-Site-Id", siteId);
             conn.setRequestProperty("X-Kfh-Pass", secret);
             conn.setRequestProperty("X-Kfh-Agent", "kfh-agent");
-            conn.setRequestProperty("X-Kfh-Version", "2.3");
+            conn.setRequestProperty("X-Kfh-Version", "2.4");
             conn.setDoOutput(true);
             conn.setFixedLengthStreamingMode(reqBytes.length);
             OutputStream os = conn.getOutputStream();

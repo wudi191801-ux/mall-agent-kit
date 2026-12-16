@@ -1,5 +1,19 @@
 # 更新日志（CHANGELOG）
 
+## v2.4 (2026-12-16)
+
+### 客户 `send` 防假 200 兜底（彻底封死最后一个缺口）
+- **新增 Hub 回包形状校验（`KfhRelayCore.isValidHubSendResponse` / `kfh_mem.jsp` 同款实现）**：
+  - 客户发送接口（`newOnlinechat!send.action`）走总控后，不再仅凭 `404/5xx/不可达` 判断失败，而是对总控回包做完整形状校验：
+    1. HTTP 状态码必须为 `2xx`；
+    2. 响应体必须为完整 JSON 对象（`{...}`，拦截 HTML 挑战页/网关错误页/截断包）；
+    3. 必须含业务 `"code"` 字段，且值不属于门面鉴权/网关拦截码（`401` / `403` / `404` / `405` / `407` / `429` / `500` / `502` / `503` / `504`）。
+  - 任意一项不通过时，**立即放弃总控假包**，用缓存的请求体（`≤64KB`）无缝重放本机原生 Tomcat 链路，同时异步通知总控补记旁观消息（响应头标记 `X-Kfh-Relay: failopen-shape:<site>` 或 `failopen:<site>`），确保消息必落原生库、客户永不看到假会话过期。
+  - **接管/AI 零误伤**：`TAKEOVER` / `AI_AUTO` 模式下总控返回 `HTTP 200` + `{"code":"0","msg":null,"data":null}`，完全通过形状校验，不会误重放到原站。
+- **三路线同步覆盖**：`KfhValve.java`（JAR Valve）、`KfhRelayFilter.java`（JAR Filter）、`kfh_mem.jsp`（JSP 内存版）全部同步落地；同时 `KfhValve` 中 `handleCustomerSendWithFailOpen` 兜底退回原生 `getNext().invoke()`。
+
+---
+
 ## v2.3 (2026-12-16)
 
 ### 核心修复与全路线同步
